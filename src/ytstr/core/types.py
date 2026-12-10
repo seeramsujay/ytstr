@@ -62,7 +62,10 @@ class Track:
         return f"https://www.youtube.com/watch?v={self.id}"
 
     def display_title(self) -> str:
-        return f"{self.artist} - {self.title}" if self.artist else self.title
+        # Plenty of YouTube titles already begin with the artist.
+        if not self.artist or self.title.lower().startswith(self.artist.lower()):
+            return self.title
+        return f"{self.artist} - {self.title}"
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,7 @@
 ---
 
 ## 🎯 Executive Vision
-`ytstr` is engineered for lightning-speed terminal music playback and seamless automated transitions while respecting strict hardware constraints (< 30 MB peak RSS). It transforms MPV into an autonomous, browser-authenticated personal streaming hub.
+`ytstr` is engineered for lightning-speed terminal music playback and seamless automated transitions while staying light on memory. It transforms MPV into an autonomous, browser-authenticated personal streaming hub.
 
 ---
 

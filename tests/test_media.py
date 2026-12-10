@@ -27,6 +27,12 @@ def add(cache, track_id, size=2000, age=0):
     return path
 
 
+def test_display_title_names_the_artist_once():
+    assert Track("x", "Voyager", "Daft Punk").display_title() == "Daft Punk - Voyager"
+    assert Track("x", "Daft Punk - Voyager", "Daft Punk").display_title() == "Daft Punk - Voyager"
+    assert Track("x", "Voyager").display_title() == "Voyager"
+
+
 @pytest.mark.parametrize(
     ("name", "expected"),
     [

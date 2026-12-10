@@ -78,7 +78,7 @@
     <g transform="translate(2, 185)">
       <!-- Badge 1: Peak RAM -->
       <rect x="0" y="0" width="130" height="32" rx="8" fill="#161b26" stroke="#252e42"/>
-      <text x="65" y="20" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#a0aec0">⚡ &lt; 30MB RAM</text>
+      <text x="65" y="20" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#a0aec0">⚡ 20–50 MB RAM</text>
 
       <!-- Badge 2: Auto-DJ -->
       <rect x="140" y="0" width="145" height="32" rx="8" fill="#161b26" stroke="#252e42"/>
