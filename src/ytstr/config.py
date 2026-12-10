@@ -23,6 +23,18 @@ YTM_AUTH_FILE = CONFIG_DIR / "ytm_auth.json"
 # Cache Directory (Disk-backed, avoid filling RAM via /dev/shm)
 CACHE_BASE_DIR = Path(os.path.expanduser("~/.cache/ytstr"))
 
+CACHE_DIR = CACHE_BASE_DIR
+
+
+def _cache_limit() -> int:
+    try:
+        return max(0, int(os.environ.get("YTSTR_CACHE_MB", ""))) * 1024 * 1024
+    except ValueError:
+        return 200 * 1024 * 1024
+
+
+CACHE_LIMIT_BYTES = _cache_limit()  # override with YTSTR_CACHE_MB
+
 # Audio DSP Defaults
 DEFAULT_CROSSFADE_SEC = 3.0
 ANALYSIS_WINDOW_MS = 5000

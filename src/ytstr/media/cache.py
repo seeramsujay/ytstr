@@ -1,0 +1,89 @@
+"""On-disk audio cache, bounded by size and shared between sessions."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import shutil
+import tempfile
+import time
+from collections.abc import Collection
+from pathlib import Path
+
+from ytstr.config import CACHE_DIR, CACHE_LIMIT_BYTES
+
+_MIN_BYTES = 1024  # anything smaller is a failed download
+
+
+def safe_filename(name: str) -> str:
+    """Make a string safe to use as a file name on any platform."""
+    cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f]', "", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    while len(cleaned.encode()) > 200:
+        cleaned = cleaned[:-1]
+    return cleaned or "untitled"
+
+
+class AudioCache:
+    """Least-recently-used cache of audio files, keyed by video id.
+
+    Files only appear under their final name once complete: downloads happen in
+    a private staging directory, which is removed on close.
+    """
+
+    def __init__(self, root: Path = CACHE_DIR, limit: int = CACHE_LIMIT_BYTES):
+        self.limit = limit
+        self.dir = root / "audio"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for stale in root.glob("staging-*"):  # left behind by a session that was killed
+            with contextlib.suppress(OSError):
+                if time.time() - stale.stat().st_mtime > 86400:
+                    shutil.rmtree(stale, ignore_errors=True)
+        self.staging = Path(tempfile.mkdtemp(prefix="staging-", dir=root))
+
+    def get(self, track_id: str) -> Path | None:
+        """Path of a cached track, marking it recently used."""
+        key = safe_filename(track_id)
+        for path in self.dir.glob(f"{_glob_escape(key)}.*"):
+            with contextlib.suppress(OSError):
+                if path.stem == key and path.stat().st_size >= _MIN_BYTES:
+                    os.utime(path)
+                    return path
+        return None
+
+    def put(self, track_id: str, staged: Path) -> Path:
+        """Move a finished download into the cache."""
+        dest = self.dir / f"{safe_filename(track_id)}{staged.suffix}"
+        os.replace(staged, dest)
+        return dest
+
+    def discard(self, track_id: str) -> None:
+        """Delete a cached track, e.g. because it would not play."""
+        if path := self.get(track_id):
+            path.unlink(missing_ok=True)
+
+    def trim(self, keep: Collection[str] = ()) -> None:
+        """Delete the least recently used files over the size limit, sparing ``keep``."""
+        keep_keys = {safe_filename(k) for k in keep}
+        entries = []
+        for path in self.dir.iterdir():
+            with contextlib.suppress(OSError):
+                st = path.stat()
+                entries.append((st.st_mtime, st.st_size, path))
+        total = sum(size for _, size, _ in entries)
+        for _, size, path in sorted(entries, key=lambda e: e[0]):
+            if total <= self.limit:
+                break
+            if path.stem in keep_keys:
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink()
+                total -= size
+
+    def close(self) -> None:
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+
+def _glob_escape(s: str) -> str:
+    return re.sub(r"([*?[])", r"[\1]", s)

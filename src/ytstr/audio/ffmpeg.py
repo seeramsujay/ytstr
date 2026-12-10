@@ -23,8 +23,7 @@ def run(cmd: Sequence[str], timeout: float = 30.0) -> bytes:
         res = subprocess.run(
             cmd,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             timeout=timeout,
             start_new_session=True,  # keep Ctrl-C in our terminal from killing it mid-write
         )

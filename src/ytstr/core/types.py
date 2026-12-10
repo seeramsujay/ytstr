@@ -15,6 +15,11 @@ class PlaybackMode(str, Enum):
     NO_MIX = "no_mix"  # Direct sequential playback (lowest RAM & CPU)
     STREAM = "stream"  # Zero-download direct streaming via mpv
 
+    @property
+    def mixes(self) -> bool:
+        """Whether tracks are blended into one another."""
+        return self in (PlaybackMode.AUTO_DJ, PlaybackMode.LIGHT_MIX)
+
 
 class TransitionType(str, Enum):
     """Psychoacoustic DJ transition styles."""
