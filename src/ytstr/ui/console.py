@@ -21,6 +21,8 @@ from ytstr.playback.player import Player, Snapshot, Status
 from ytstr.ui import mediakeys
 from ytstr.ui.terminal import error, info, print_banner, print_track_card, success
 
+_ESC_TIMEOUT = 0.05  # an escape sequence's bytes arrive closer together than this
+_PARTIAL = re.compile(r"\x1b(?:\[[0-9;]*|O)?\Z")
 _KEY = re.compile(r"\x1b(?:\[|O)[0-9;]*[A-Za-z~]|.", re.DOTALL)
 
 
@@ -82,27 +84,39 @@ def play(target: str, mode: PlaybackMode, *, shuffle: bool, save_dir: Path | Non
             random.shuffle(tracks)
         print_banner(mode, save_dir)
 
-        wake_r, wake_w = os.pipe()
-        os.set_blocking(wake_w, False)
-
-        def wake(_: Snapshot) -> None:
-            with contextlib.suppress(OSError):  # full means a wake-up is already due
-                os.write(wake_w, b"x")
-
-        player = Player(downloader, cache, mode, save_dir=save_dir, ipc_socket=ipc_socket, on_change=wake)
-        try:
-            mediakeys.listen(player)
-            player.play(tracks)
-            return _loop(player, wake_r)
-        except KeyboardInterrupt:
-            return 0
-        finally:
-            player.close()
-            os.close(wake_r)
-            os.close(wake_w)
-            success("Playback stopped.")
+        with _wake_pipe() as (wake_r, wake):
+            player = Player(downloader, cache, mode, save_dir=save_dir, ipc_socket=ipc_socket, on_change=wake)
+            stop_keys = None
+            try:
+                stop_keys = mediakeys.listen(player)
+                player.play(tracks)
+                return _loop(player, wake_r)
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                if stop_keys:
+                    stop_keys()
+                player.close()
+                success("Playback stopped.")
     finally:
         cache.close()
+
+
+@contextlib.contextmanager
+def _wake_pipe() -> Iterator[tuple[int, Callable[[Snapshot], None]]]:
+    """A descriptor to wait on, and a function that wakes whoever is waiting."""
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+
+    def wake(_: Snapshot) -> None:
+        with contextlib.suppress(OSError):  # full means a wake-up is already due
+            os.write(wake_w, b"x")
+
+    try:
+        yield wake_r, wake
+    finally:
+        os.close(wake_r)
+        os.close(wake_w)
 
 
 def _loop(player: Player, wake_r: int) -> int:
@@ -110,28 +124,35 @@ def _loop(player: Player, wake_r: int) -> int:
     shown: tuple[str, int] | None = None
     last_error = ""
     started = False
+    typed = ""  # the start of an escape sequence, the rest of which is yet to arrive
     with _raw_input() as keyboard:
         sources = [wake_r] if keyboard is None else [wake_r, keyboard]
         while True:
-            ready, _, _ = select.select(sources, [], [])
+            ready, _, _ = select.select(sources, [], [], _ESC_TIMEOUT if typed else None)
             if wake_r in ready:
                 os.read(wake_r, 4096)
             if keyboard in ready:
                 data = os.read(keyboard, 256)
                 if not data:
                     return 0
-                for key in split_keys(data.decode("utf-8", "replace")):
+                typed += data.decode("utf-8", "replace")
+                complete = _PARTIAL.sub("", typed)
+                typed = typed[len(complete) :]
+                for key in split_keys(complete):
                     if key in "qQ":
                         return 0
                     if action := keys.get(key):
                         action()
+            elif not ready:
+                typed = ""  # just the Esc key, which does nothing
 
             snap = player.snapshot
             started = started or snap.status is not Status.IDLE
             if snap.error and snap.error != last_error:
                 error(snap.error)
             last_error = snap.error
-            if started and snap.status in (Status.ENDED, Status.IDLE):
+            # Idle with an error: mpv died, perhaps before we saw it start.
+            if snap.status is Status.ENDED or (snap.status is Status.IDLE and (started or snap.error)):
                 return 1 if snap.error else 0
             if snap.status is Status.PLAYING and snap.current:
                 now = (snap.current.id, snap.index)

@@ -82,7 +82,8 @@ fi
 # 4. Sync Virtual Environment via uv
 echo -e "${CYAN}→ Building virtual environment and installing dependencies...${NC}"
 cd "$SOURCE_DIR"
-uv sync --quiet --all-extras --no-dev
+# The launchers below expect it here, whatever the caller's environment says.
+UV_PROJECT_ENVIRONMENT="$SOURCE_DIR/.venv" uv sync --quiet --all-extras --no-dev
 
 # 5. Create Standalone CLI and TUI Launchers in ~/.local/bin
 mkdir -p "$HOME/.local/bin"

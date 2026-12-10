@@ -51,6 +51,13 @@ def probe_duration(path: PathArg) -> float:
         raise FFmpegError(f"no duration reported for {path}") from e
 
 
+def probe_tag(path: PathArg, name: str) -> str:
+    """A metadata tag of a media file, or an empty string."""
+    entries = f"format_tags={name}:stream_tags={name}"  # some formats keep tags on the stream
+    out = run(["ffprobe", "-v", "error", "-show_entries", entries, "-of", "default=nw=1:nk=1", str(path)], timeout=15.0)
+    return out.decode("utf-8", "replace").strip()
+
+
 def slice_args(path: PathArg, start: float, length: float) -> list[str]:
     """Input arguments selecting ``length`` seconds of ``path`` from ``start``."""
     return ["-ss", f"{max(0.0, start):.6f}", "-t", f"{length:.6f}", "-i", str(path)]

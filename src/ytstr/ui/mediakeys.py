@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from ytstr.config import global_media_keys_enabled
 from ytstr.playback.player import Player
 
 
-def listen(player: Player) -> None:
-    """Control the player with the keyboard's media keys, where supported."""
+def listen(player: Player) -> Callable[[], None] | None:
+    """Control the player with the keyboard's media keys, where supported.
+
+    Returns a function to stop doing so.
+    """
     if not global_media_keys_enabled():
-        return
+        return None
     try:
         from pynput import keyboard
     except Exception:  # not installed, or no display to attach to
-        return
+        return None
 
     # Only dedicated media keys: these are seen system-wide, whatever has focus.
     actions = {
@@ -31,4 +36,5 @@ def listen(player: Player) -> None:
         listener.daemon = True
         listener.start()
     except Exception:
-        return
+        return None
+    return listener.stop

@@ -102,14 +102,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.login:
         return _login(args.login)
-    if args.list:
-        return _list()
-    if args.add:
-        add_playlist(*args.add)
-        success(f"Added playlist: '{args.add[0]}'")
-        return 0
-    if args.remove is not None:
-        return _remove(args.remove)
+    try:
+        if args.list:
+            return _list()
+        if args.add:
+            add_playlist(*args.add)
+            success(f"Added playlist: '{args.add[0]}'")
+            return 0
+        if args.remove is not None:
+            return _remove(args.remove)
+    except OSError as e:
+        error(f"Saved playlists: {e}")
+        return 1
 
     from ytstr.playback.mpv import MpvError
 

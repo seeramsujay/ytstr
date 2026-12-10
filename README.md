@@ -35,14 +35,14 @@
 ## ⚡ Installation
 
 ### 1. One-Line Script (Recommended)
-Needs `mpv` and `ffmpeg`. Sets up the environment with `uv`, adds `ytstr` to `~/.local/bin/`, and puts that on your `$PATH`:
+Needs `mpv` and `ffmpeg`, and [Deno](https://deno.com) or Node.js for full YouTube support. Sets up the environment with `uv`, adds `ytstr` to `~/.local/bin/`, and puts that on your `$PATH`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/seeramsujay/ytstr/master/install.sh | bash
 ```
 
 ### 2. Standalone Binary (no Python needed)
-Needs `mpv` and `ffmpeg`. Download from the [Latest Release](https://github.com/seeramsujay/ytstr/releases):
+Has the same requirements. Download from the [Latest Release](https://github.com/seeramsujay/ytstr/releases):
 
 ```bash
 curl -L -o ytstr https://github.com/seeramsujay/ytstr/releases/latest/download/ytstr
@@ -133,9 +133,10 @@ Resident memory while playing, measured on Linux (Python 3.12, mpv 0.37):
 Looking up a track also runs yt-dlp for a second or two (about 60 MB), all of
 which is released when it exits.
 
-Downloaded tracks are kept in `~/.cache/ytstr`, up to 200 MB, oldest removed
-first. Set `YTSTR_CACHE_MB` to change the limit, or use `--stream` to never
-write audio to disk.
+Downloaded tracks are kept in `~/.cache/ytstr`. Beyond 200 MB, the oldest are
+removed first, except for the current track and the two after it. Set
+`YTSTR_CACHE_MB` to change the limit. With `--stream`, only tracks you save are
+written to disk.
 
 ---
 

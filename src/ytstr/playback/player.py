@@ -63,6 +63,7 @@ class Snapshot:
     mode: PlaybackMode = PlaybackMode.NO_MIX
     transition: str = ""  # how the current track was mixed in
     error: str = ""
+    session: int = 0  # changes whenever the queue is replaced or cleared
 
     @property
     def current(self) -> Track | None:
@@ -125,7 +126,11 @@ class Player:
         self._retried = False
         self._failures = 0
         self._settled = False
+        self._visit = 0  # changes whenever we cut to a track
+        self._session = 0
         self._timer: threading.Timer | None = None
+        self._position = (0.0, 0.0, 0.0)  # elapsed, total, and when that was
+        self._position_wanted = False
 
         self._urls: dict[str, tuple[str, float]] = {}
         self._mixes: dict[tuple[str, str, PlaybackMode], Mix] = {}
@@ -147,16 +152,21 @@ class Player:
         """Replace the queue and start playing."""
         self._post(self._do_play, list(tracks), index)
 
-    def append(self, tracks: Iterable[Track]) -> None:
-        """Add tracks to the end of the queue, skipping any already in it."""
-        self._post(self._do_append, list(tracks))
+    def append(self, tracks: Iterable[Track], session: int | None = None) -> None:
+        """Add tracks to the end of the queue, skipping any already in it.
+
+        If ``session`` is given and the queue has been replaced since, they are
+        dropped. If the queue has just run out, they start playing.
+        """
+        self._post(self._do_append, list(tracks), session)
 
     def remove(self, index: int, track_id: str) -> None:
         """Remove the track at ``index``, if it is still ``track_id``."""
         self._post(self._do_remove, index, track_id)
 
-    def jump(self, index: int) -> None:
-        self._post(self._do_jump, index)
+    def jump(self, index: int, track_id: str) -> None:
+        """Play the track at ``index``, if it is still ``track_id``."""
+        self._post(self._do_jump, index, track_id)
 
     def next(self) -> None:
         self._post(lambda: self._do_jump(self._index + 1))
@@ -166,6 +176,9 @@ class Player:
 
     def set_mode(self, mode: PlaybackMode) -> None:
         self._post(self._do_set_mode, mode)
+
+    def cycle_mode(self) -> None:
+        self._post(lambda: self._do_set_mode(self._mode.following()))
 
     def stop(self) -> None:
         self._post(self._do_stop)
@@ -180,10 +193,21 @@ class Player:
         self._post(self._mpv.command, "add", "volume", delta)
 
     def position(self) -> tuple[float, float]:
-        """(elapsed, total) seconds of the current track. Asks mpv, so call it sparingly."""
-        if self.snapshot.status is not Status.PLAYING:
+        """(elapsed, total) seconds of the current track.
+
+        Never waits for mpv: this is the last known position, moved on by the
+        time since, and asks for a newer one to be ready for next time.
+        """
+        snap = self.snapshot
+        if snap.status is not Status.PLAYING:
             return 0.0, 0.0
-        return float(self._mpv.get("time-pos", 0.0)), float(self._mpv.get("duration", 0.0))
+        if not self._position_wanted:
+            self._position_wanted = True
+            self._post(self._update_position)
+        elapsed, total, when = self._position
+        if when and not snap.paused:
+            elapsed += time.monotonic() - when
+        return (min(elapsed, total) if total else elapsed), total
 
     def close(self) -> None:
         """Stop everything. Safe to call more than once."""
@@ -220,14 +244,21 @@ class Player:
             self._mode,
             self._current.mix.kind.value if self._current and self._current.mix else "",
             self._error,
+            self._session,
         )
         if snap != self.snapshot:
             self.snapshot = snap
             self._on_change(snap)
 
+    def _update_position(self) -> None:
+        self._position_wanted = False
+        elapsed, total = float(self._mpv.get("time-pos", 0.0)), float(self._mpv.get("duration", 0.0))
+        self._position = (elapsed, total, time.monotonic() if total else 0.0)
+
     # -- Queue operations ------------------------------------------------
 
     def _do_play(self, tracks: list[Track], index: int) -> None:
+        self._session += 1
         self._tracks = tracks
         self._failures = 0
         if tracks:
@@ -235,12 +266,16 @@ class Player:
         else:
             self._do_stop()
 
-    def _do_append(self, tracks: list[Track]) -> None:
+    def _do_append(self, tracks: list[Track], session: int | None = None) -> None:
+        if session is not None and session != self._session:
+            return
         known = {t.id for t in self._tracks}
         for t in tracks:
             if t.id not in known:
                 known.add(t.id)
                 self._tracks.append(t)
+        if self._status is Status.ENDED and not self._error:
+            self._do_jump(self._index + 1)  # they were wanted a moment ago
         self._pump()
 
     def _do_remove(self, index: int, track_id: str) -> None:
@@ -259,8 +294,8 @@ class Player:
             self._finish_queue()
         self._pump()
 
-    def _do_jump(self, index: int) -> None:
-        if 0 <= index < len(self._tracks):
+    def _do_jump(self, index: int, track_id: str | None = None) -> None:
+        if 0 <= index < len(self._tracks) and track_id in (None, self._tracks[index].id):
             self._failures = 0
             self._goto(index)
 
@@ -277,6 +312,7 @@ class Player:
 
     def _do_stop(self) -> None:
         self._unload()
+        self._session += 1
         self._tracks, self._index, self._status = [], -1, Status.IDLE
         self._cancel_jobs(keep=set())
 
@@ -292,17 +328,18 @@ class Player:
         track = self._tracks[index]
         self._failed -= {("url", track.id), ("file", track.id)}
         # Don't prefetch for tracks the user is only skipping past.
+        self._visit += 1
         self._settled = self._settle <= 0
         if self._timer:
             self._timer.cancel()
         if not self._settled:
-            self._timer = threading.Timer(self._settle, self._post, (self._on_settled, index, track.id))
+            self._timer = threading.Timer(self._settle, self._post, (self._on_settled, self._visit))
             self._timer.daemon = True
             self._timer.start()
         self._entered()
 
-    def _on_settled(self, index: int, track_id: str) -> None:
-        if self._index == index and self._tracks[index].id == track_id:
+    def _on_settled(self, visit: int) -> None:
+        if self._visit == visit:
             self._settled = True
             self._pump()
 
@@ -320,6 +357,7 @@ class Player:
         self._entered()
 
     def _entered(self) -> None:
+        self._position = (0.0, 0.0, 0.0)
         track = self._tracks[self._index]
         self._mpv.set("force-media-title", track.display_title())
         if self._save_dir:
@@ -404,6 +442,7 @@ class Player:
         window = self._tracks[self._index : self._index + _WINDOW]
         ids = {t.id for t in window}
         wanted = {(kind, i) for kind in ("url", "file") for i in ids}
+        self._cache.keep = frozenset(ids)
         wanted |= {("mix", a.id, b.id, self._mode) for a, b in zip(window, window[1:], strict=False)}
         self._cancel_jobs(keep=wanted)
         self._urls = {k: v for k, v in self._urls.items() if k in ids}
@@ -498,7 +537,7 @@ class Player:
         self._mix_count += 1
         dest = self._cache.staging / f"mix-{self._mix_count}.wav"
         light, fade = self._mode is PlaybackMode.LIGHT_MIX, self._crossfade
-        self._start(("mix", *key), lambda cancel: _render(a, b, light, fade, dest))
+        self._start(("mix", *key), lambda cancel: _render(a, b, light, fade, dest, cancel))
 
     def _start(self, key: tuple, work: Callable[[threading.Event], Any]) -> None:
         if key in self._jobs or key in self._failed:
@@ -508,6 +547,8 @@ class Player:
         def job() -> None:
             result, error = None, None
             try:
+                if cancel.is_set():  # while waiting for a worker
+                    raise Cancelled("cancelled")
                 result = work(cancel)
             except Exception as e:
                 error = e
@@ -529,8 +570,6 @@ class Player:
                     self._error = f"Not saved: {error}"
         elif key[0] == "url":
             self._urls[key[1]] = (result, time.monotonic())
-        elif key[0] == "file":
-            self._cache.trim(keep={t.id for t in self._tracks[max(0, self._index) : self._index + _WINDOW]})
         elif key[0] == "mix":
             self._mixes[key[1:]] = result
         self._pump()
@@ -540,9 +579,18 @@ class Player:
             self._jobs.pop(key).set()
 
 
-def _render(a: Path, b: Path, light: bool, fade: float, dest: Path) -> Mix:
+def _render(a: Path, b: Path, light: bool, fade: float, dest: Path, cancel: threading.Event) -> Mix:
+    def check() -> None:  # between steps, each of which takes a fraction of a second
+        if cancel.is_set():
+            raise Cancelled("cancelled")
+
     a_dur, b_dur = probe_duration(a), probe_duration(b)
-    kind = TransitionType.FADE if light else choose_transition(analyze(a, a_dur - WINDOW_S), analyze(b, 0.0))
+    check()
+    kind = TransitionType.FADE
+    if not light:
+        tail, head = analyze(a, a_dur - WINDOW_S), analyze(b, 0.0)
+        kind = choose_transition(tail, head)
+        check()
     try:
         return render_mix(kind, a, a_dur, b, b_dur, fade, dest)
     except BaseException:

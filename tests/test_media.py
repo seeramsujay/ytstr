@@ -1,10 +1,12 @@
 """The audio cache and the yt-dlp subprocess wrapper."""
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -64,12 +66,22 @@ def test_truncated_files_are_not_used(cache):
 
 
 def test_trim_removes_least_recently_used_first(cache):
-    for i in range(8):  # 16 kB in a 10 kB cache
+    cache.limit = 100_000
+    for i in range(8):
         add(cache, f"t{i}", age=100 - i)
     cache.get("t0")  # now the most recently used
+    cache.limit = 10_000  # room for five
     cache.trim(keep={"t1"})
     left = {p.stem for p in cache.dir.iterdir()}
     assert left == {"t0", "t1", "t5", "t6", "t7"}
+
+
+def test_every_download_keeps_the_cache_within_its_limit(cache):
+    cache.keep = frozenset({"t0"})
+    for i in range(20):
+        add(cache, f"t{i}", age=100 - i)
+    left = {p.stem for p in cache.dir.iterdir()}
+    assert left == {"t0", "t16", "t17", "t18", "t19"}
 
 
 def test_close_removes_staging_but_keeps_audio(cache):
@@ -88,6 +100,13 @@ def test_staging_left_by_killed_sessions_is_cleaned_up(tmp_path):
     AudioCache(tmp_path)
     assert not old.exists()
     assert recent.exists()
+
+
+def test_staging_of_a_long_running_session_is_left_alone(tmp_path):
+    running = AudioCache(tmp_path)
+    os.utime(running.staging, (time.time() - 100_000,) * 2)
+    AudioCache(tmp_path)
+    assert running.staging.exists()
 
 
 @pytest.fixture
@@ -169,3 +188,42 @@ def test_cancelling_kills_the_whole_process_tree(cache, fake_ytdlp, tmp_path):
 def test_frozen_builds_run_themselves_as_the_worker(monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     assert ytdlp._command()[:2] == [sys.executable, "--internal-yt-dlp"]
+
+
+def test_waiting_for_another_download_can_be_cancelled(cache):
+    downloader = Downloader(cache)
+    downloader._fetching["abc"] = busy = threading.Lock()
+    cancel = threading.Event()
+    threading.Timer(0.2, cancel.set).start()
+    with busy, pytest.raises(Cancelled):
+        downloader.fetch(Track("abc"), cancel)
+
+
+@pytest.fixture
+def saver(cache, tmp_path):
+    """Saves tracks that are already in the cache."""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg is not installed")
+
+    def save(track, count=1):
+        if not cache.get(track.id):
+            path = cache.dir / f"{track.id}.webm"
+            source = ["-f", "lavfi", "-i", "anoisesrc=d=1", "-c:a", "libopus"]
+            subprocess.run(["ffmpeg", "-v", "error", *source, path], check=True)
+        with ThreadPoolExecutor(count) as pool:
+            return list(pool.map(lambda _: downloader.save(track, tmp_path / "out"), range(count)))
+
+    downloader = Downloader(cache)
+    return save
+
+
+def test_saving_twice_makes_one_file(saver, tmp_path):
+    saved = saver(Track("a", "Intro"), count=4)
+    assert {p.name for p in saved} == {"Intro.opus"}
+    assert [p.name for p in (tmp_path / "out").iterdir()] == ["Intro.opus"]
+
+
+def test_saving_different_tracks_of_the_same_name_keeps_both(saver, tmp_path):
+    for track_id in ("a", "b", "b", "a"):
+        saver(Track(track_id, "Intro"))
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"Intro.opus", "Intro [b].opus"}

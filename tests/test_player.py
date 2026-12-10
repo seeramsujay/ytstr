@@ -157,7 +157,7 @@ def rig(tmp_path):
 
 @pytest.fixture
 def fake_render(monkeypatch):
-    def render(a, b, light, fade, dest):
+    def render(a, b, light, fade, dest, cancel):
         dest.write_bytes(b"mix")
         return Mix(TransitionType.FADE if light else TransitionType.MELT, dest, 3.0, 177.0, 3.0)
 
@@ -210,7 +210,7 @@ def test_skipping_cancels_downloads_no_longer_needed(rig):
     r.dl.hang.add(("file", "t1"))
     r.play()
     wait_for(lambda: ("file", "t1") in r.dl.calls)
-    r.player.jump(3)
+    r.player.jump(3, "t3")
     wait_for(lambda: r.dl.cancelled == [("file", "t1")])
 
 
@@ -396,3 +396,104 @@ def test_close_is_prompt_with_work_in_flight(rig):
     start = time.monotonic()
     r.player.close()
     assert time.monotonic() - start < 1.0
+
+
+def test_positions_are_converted_when_a_mix_uses_more_or_less_than_it_lasts(rig, monkeypatch):
+    def render(a, b, light, fade, dest, cancel):  # as a tape stop: 3 s long, from 2 s of each track
+        dest.write_bytes(b"mix")
+        return Mix(TransitionType.TAPE_STOP, dest, 3.0, 178.0, 2.0)
+
+    monkeypatch.setattr(player_module, "_render", render)
+    r = rig(PlaybackMode.AUTO_DJ)
+    r.play()
+    r.wait_queued()
+    assert float(r.mpv.props["end"]) == 178.0
+    r.mpv.end_track()
+    wait_for(lambda: r.snap.index == 1)
+    r.wait_queued()
+    assert float(r.mpv.props["end"]) == 179.0  # 1 s later, the mix being 1 s longer than what it replaces
+
+
+def test_removing_an_earlier_track_does_not_stop_prefetching(rig):
+    r = rig(settle=0.3)
+    r.play(index=2)
+    r.player.remove(0, "t0")
+    r.wait_queued()
+    assert r.urls()[1].endswith("t3.opus")
+
+
+def test_jump_ignores_a_stale_index(rig):
+    r = rig()
+    r.play()
+    r.player.jump(2, "t1")
+    r.sync()
+    assert r.snap.index == 0
+
+
+def test_append_for_a_replaced_queue_is_dropped(rig):
+    r = rig()
+    r.play(TRACKS[:1])
+    session = r.snap.session
+    r.play(TRACKS[1:2])
+    r.player.append(TRACKS[2:], session)
+    r.sync()
+    assert r.snap.tracks == (TRACKS[1],)
+    r.player.stop()
+    r.sync()
+    r.player.append(TRACKS[2:], r.snap.session - 1)
+    r.sync()
+    assert r.snap.tracks == ()
+
+
+def test_append_after_the_queue_ran_out_carries_on(rig):
+    r = rig()
+    r.play(TRACKS[:1])
+    r.mpv.end_track()
+    wait_for(lambda: r.snap.status is Status.ENDED)
+    r.player.append(TRACKS[:1])  # nothing new
+    r.sync()
+    assert r.snap.status is Status.ENDED
+    r.player.append(TRACKS[1:3], r.snap.session)
+    wait_for(lambda: r.snap.index == 1 and r.snap.status is Status.PLAYING)
+
+
+def test_append_does_not_resume_after_giving_up(rig):
+    r = rig()
+    r.dl.broken |= {(k, t.id) for k in ("url", "file") for t in TRACKS}
+    r.player.play(TRACKS[:2])
+    wait_for(lambda: r.snap.status is Status.ENDED)
+    r.player.append(TRACKS[2:])
+    r.sync()
+    assert r.snap.status is Status.ENDED
+
+
+def test_cycling_the_mode_twice_quickly(rig):
+    r = rig()
+    r.player.cycle_mode()
+    r.player.cycle_mode()
+    r.sync()
+    wait_for(lambda: r.snap.mode is PlaybackMode.STREAM)
+
+
+def test_position_never_waits_for_mpv(rig):
+    r = rig()
+    r.play()
+    r.sync()
+    r.player.position()
+    r.sync()
+    real, held = r.mpv.get, threading.Event()
+    r.mpv.get = lambda *args: held.wait(5) and real(*args)
+    start = time.monotonic()
+    for _ in range(3):
+        elapsed, total = r.player.position()
+    assert time.monotonic() - start < 0.5
+    assert elapsed == pytest.approx(10.0, abs=0.5)
+    assert total == 180.0
+    held.set()
+
+
+def test_cancelled_mix_stops_between_steps(monkeypatch, tmp_path):
+    cancel = threading.Event()
+    monkeypatch.setattr(player_module, "probe_duration", lambda path: cancel.set() or 100.0)
+    with pytest.raises(Cancelled):
+        player_module._render(tmp_path, tmp_path, False, 3.0, tmp_path / "x.wav", cancel)

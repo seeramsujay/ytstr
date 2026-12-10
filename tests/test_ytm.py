@@ -74,7 +74,7 @@ def test_login_without_a_session_fails(auth):
     assert "Chrome" in message
 
 
-@pytest.mark.parametrize("content", ["", "not json", "[]", "{}"])
+@pytest.mark.parametrize("content", ["", "not json", "[]", "{}", '{"cookie": null}'])
 def test_damaged_login_file_counts_as_logged_out(auth, content):
     auth.auth_path.parent.mkdir()
     auth.auth_path.write_text(content)
@@ -140,3 +140,39 @@ def test_unusable_credentials_fall_back_to_the_public_catalogue(auth):
     public.search.return_value = [{"videoId": "v"}]
     with patch("ytmusicapi.YTMusic", side_effect=[ValueError("bad cookie"), public]):
         assert YouTubeMusicClient(auth).search("x") == [Track("v")]
+
+
+def test_personal_requests_explain_a_rejected_login(auth):
+    log_in(auth)
+    client = YouTubeMusicClient(auth)
+    with patch("ytmusicapi.YTMusic", side_effect=[ValueError("bad cookie"), MagicMock()]):
+        client.search("x")
+    for request in (client.liked, client.playlists):
+        with pytest.raises(YouTubeMusicError, match="Log in again"):
+            request()
+
+
+def test_logging_out_while_connecting_does_not_keep_the_old_login(auth):
+    log_in(auth)
+    client = YouTubeMusicClient(auth)
+    old, new = MagicMock(), MagicMock()
+
+    def connect(path=None):
+        if path:
+            auth.logout()
+            client.reset()
+            return old
+        return new
+
+    with patch("ytmusicapi.YTMusic", side_effect=connect):
+        client.search("x")
+        client.search("x")
+    assert new.search.called
+
+
+def test_a_failed_write_leaves_the_login_alone(auth):
+    log_in(auth)
+    with pytest.raises(TypeError):
+        auth._write({"cookie": object()})
+    assert auth.is_authenticated()
+    assert list(auth.auth_path.parent.iterdir()) == [auth.auth_path]

@@ -16,9 +16,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
-from ytstr.audio.ffmpeg import ffmpeg
+from ytstr.audio.ffmpeg import FFmpegError, ffmpeg, probe_tag
 from ytstr.core.types import Track
 from ytstr.media.cache import AudioCache, safe_filename
 
@@ -101,6 +102,18 @@ def _track(entry: dict) -> Track | None:
     )
 
 
+@contextlib.contextmanager
+def _holding(lock: threading.Lock, cancel: threading.Event | None) -> Iterator[None]:
+    """Hold a lock, giving up the wait for it if cancelled."""
+    while not lock.acquire(timeout=0.1):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("cancelled")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class Downloader:
     """Looks up, streams and downloads tracks."""
 
@@ -108,6 +121,7 @@ class Downloader:
         self.cache = cache
         self._lock = threading.Lock()
         self._fetching: dict[str, threading.Lock] = {}
+        self._saving = threading.Lock()
 
     def find_tracks(self, target: str, cancel: threading.Event | None = None) -> list[Track]:
         """Tracks for a URL, or the top results for a search query."""
@@ -130,7 +144,7 @@ class Downloader:
         """Download a track into the cache, or return it if already there."""
         with self._lock:
             lock = self._fetching.setdefault(track.id, threading.Lock())
-        with lock:  # a second request for the same track waits for the first
+        with _holding(lock, cancel):  # a second request for the same track waits for the first
             if found := self.cache.get(track.id):
                 return found
             if track.duration_sec > MAX_CACHED_SECONDS:
@@ -151,15 +165,28 @@ class Downloader:
         source = self.fetch(track, cancel)
         suffix = ".opus" if source.suffix in (".webm", ".opus") else source.suffix
         directory.mkdir(parents=True, exist_ok=True)
-        dest = directory / f"{safe_filename(track.display_title())}{suffix}"
-        if dest.exists():
-            return dest
-        tags = ["-metadata", f"title={track.title}", "-metadata", f"artist={track.artist or ''}"]
-        # A name ffmpeg can tell the format from, renamed once complete.
-        partial = dest.with_name(f".{safe_filename(track.id)}.partial{suffix}")
-        try:
-            ffmpeg("-i", source, "-map", "0:a:0", "-c", "copy", *tags, partial, timeout=120.0)
-            os.replace(partial, dest)
-        finally:
-            partial.unlink(missing_ok=True)
+        tags = {"title": track.title, "artist": track.artist or "", "comment": track.web_url}
+        with _holding(self._saving, cancel):
+            dest = directory / f"{safe_filename(track.display_title())}{suffix}"
+            if dest.exists():
+                if _came_from(dest, track):
+                    return dest
+                # A different track of the same name.
+                dest = dest.with_name(f"{safe_filename(track.display_title())} [{safe_filename(track.id)}]{suffix}")
+                if dest.exists():
+                    return dest
+            # In its own directory, so that it can't be mistaken for a finished file.
+            with tempfile.TemporaryDirectory(dir=directory, prefix=".ytstr-") as tmp:
+                partial = Path(tmp) / f"audio{suffix}"
+                metadata = [x for k, v in tags.items() for x in ("-metadata", f"{k}={v}")]
+                ffmpeg("-i", source, "-map", "0:a:0", "-c", "copy", *metadata, partial, timeout=120.0)
+                os.replace(partial, dest)
         return dest
+
+
+def _came_from(path: Path, track: Track) -> bool:
+    """Whether a file was saved from this very track."""
+    try:
+        return probe_tag(path, "comment") == track.web_url
+    except FFmpegError:
+        return False

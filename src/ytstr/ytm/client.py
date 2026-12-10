@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from ytstr.core.types import Playlist, Section, Track
@@ -21,21 +22,42 @@ class YouTubeMusicClient:
     def __init__(self, auth: AuthManager | None = None):
         self.auth = auth or AuthManager()
         self._ytm: Any = None
+        self._rejected = False  # whether the saved login turned out to be unusable
+        self._logins = 0
+        self._lock = threading.Lock()
 
     def reset(self) -> None:
         """Pick up a change of login."""
-        self._ytm = None
+        with self._lock:
+            self._ytm, self._rejected = None, False
+            self._logins += 1
 
-    def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
+    def _connect(self) -> tuple[Any, bool]:
+        with self._lock:
+            if self._ytm is not None:
+                return self._ytm, self._rejected
+            logins = self._logins
+
         from ytmusicapi import YTMusic
 
+        rejected = False
         try:
-            if self._ytm is None:
-                try:
-                    self._ytm = YTMusic(self.auth.get_auth_filepath())
-                except Exception:  # unusable credentials: the public catalogue still works
-                    self._ytm = YTMusic()
-            return getattr(self._ytm, method)(*args, **kwargs)
+            ytm = YTMusic(self.auth.get_auth_filepath())
+        except Exception:  # unusable credentials: the public catalogue still works
+            ytm, rejected = YTMusic(), True
+        with self._lock:
+            if logins == self._logins:  # otherwise this may be for an account since logged out
+                self._ytm, self._rejected = ytm, rejected
+        return ytm, rejected
+
+    def _call(self, method: str, *args: Any, personal: bool = False, **kwargs: Any) -> Any:
+        try:
+            ytm, rejected = self._connect()
+            if personal and rejected:
+                raise YouTubeMusicError("your saved login no longer works. Log in again from the Account tab.")
+            return getattr(ytm, method)(*args, **kwargs)
+        except YouTubeMusicError:
+            raise
         except Exception as e:
             raise YouTubeMusicError(str(e) or type(e).__name__) from e
 
@@ -57,14 +79,14 @@ class YouTubeMusicClient:
         """The user's library playlists."""
         if not self.auth.is_authenticated():
             return []
-        found = map(_parse_playlist, _dicts(self._call("get_library_playlists", limit=limit)))
+        found = map(_parse_playlist, _dicts(self._call("get_library_playlists", personal=True, limit=limit)))
         return [p for p in found if p]
 
     def liked(self, limit: int = 100) -> list[Track]:
         """The user's liked songs."""
         if not self.auth.is_authenticated():
             return []
-        return _tracks(self._call("get_liked_songs", limit=limit))
+        return _tracks(self._call("get_liked_songs", personal=True, limit=limit))
 
     def playlist_tracks(self, playlist_id: str, limit: int = 100) -> list[Track]:
         """The tracks of a playlist or album."""

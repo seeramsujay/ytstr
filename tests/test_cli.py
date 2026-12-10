@@ -94,3 +94,9 @@ def test_missing_mpv_is_explained(play, capsys):
     play.side_effect = MpvError("mpv is not installed")
     assert main(["query"]) == 1
     assert "mpv is not installed" in capsys.readouterr().err
+
+
+def test_unwritable_playlists_are_explained(saved, capsys):
+    saved.parent.write_text("a file where the directory should be")
+    assert main(["--add", "x", "https://example.com"]) == 1
+    assert "Saved playlists" in capsys.readouterr().err

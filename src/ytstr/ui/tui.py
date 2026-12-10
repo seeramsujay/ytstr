@@ -16,6 +16,7 @@ import select
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -37,6 +38,7 @@ from ytstr.ytm.client import YouTubeMusicClient
 logger = logging.getLogger(__name__)
 
 _RADIO_REFILL = 5  # fetch more once this few tracks are left
+_RADIO_RETRY = 30.0  # seconds
 _MUSIC_DIR = Path("~/Music").expanduser()
 
 _HELP = """\
@@ -164,10 +166,16 @@ class TUI:
         self.status = "Press ? for help."
         self.prompt: str | None = None  # text typed so far, while searching
         self.help = False
+        self.help_scroll = 0
         self.running = True
 
-        self._radio_token = 0  # changes whenever something else starts playing
-        self._radio_seed: str | None = None  # last track we asked to be followed
+        self._play_token = 0  # changes whenever something else is asked to play
+        self._radio_seed: tuple[int, str] | None = None  # session and track we last asked to be followed
+        self._radio_retry = 0.0  # when that may be tried again, having failed
+        self._removing: Track | None = None
+        self._saves: list[threading.Thread] = []
+        self._closing = threading.Event()
+        self._wake_lock = threading.Lock()
         self._posted: SimpleQueue[Callable[[], None]] = SimpleQueue()
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_w, False)
@@ -177,8 +185,9 @@ class TUI:
     def post(self, fn: Callable[..., None], *args: Any) -> None:
         """Run something on the main thread. Safe to call from any thread."""
         self._posted.put(lambda: fn(*args))
-        with contextlib.suppress(OSError):  # full means a wake-up is already due; closed means we're quitting
-            os.write(self._wake_w, b"x")
+        with self._wake_lock, contextlib.suppress(OSError):  # full means a wake-up is already due
+            if not self._closing.is_set():
+                os.write(self._wake_w, b"x")
 
     def run(self) -> None:
         self._load_tab()
@@ -189,11 +198,17 @@ class TUI:
             if self._wake_r in ready:
                 os.read(self._wake_r, 4096)
             self._drain()
+            self._extend_radio()
             self._read_keys()
 
     def close(self) -> None:
-        os.close(self._wake_r)
-        os.close(self._wake_w)
+        """Abandon whatever is still going on in the background."""
+        with self._wake_lock:
+            self._closing.set()
+            os.close(self._wake_r)
+            os.close(self._wake_w)
+        for thread in self._saves:
+            thread.join(timeout=3.0)
 
     def _drain(self) -> None:
         with contextlib.suppress(Empty):
@@ -212,7 +227,7 @@ class TUI:
                 return
             self.handle_key(key)
 
-    def _background(self, work: Callable[[], Any], done: Callable[[Any, Exception | None], None]) -> None:
+    def _background(self, work: Callable[[], Any], done: Callable[[Any, Exception | None], None]) -> threading.Thread:
         def job() -> None:
             result, failure = None, None
             try:
@@ -222,7 +237,9 @@ class TUI:
                 failure = e
             self.post(done, result, failure)
 
-        threading.Thread(target=job, daemon=True, name="ytstr-ui-job").start()
+        thread = threading.Thread(target=job, daemon=True, name="ytstr-ui-job")
+        thread.start()
+        return thread
 
     def _load(self, view: View, message: str, work: Callable[[], list[Any]], summary: str = "") -> None:
         """Fill a view in the background."""
@@ -295,6 +312,11 @@ class TUI:
         before, self.snap = self.snap, snap
         if snap.tracks != before.tracks:
             self._refresh_queue()
+            if self._removing and len(snap.tracks) < len(before.tracks):
+                self.status = f"Removed {self._removing.display_title()}"
+            self._removing = None
+        if snap.mode is not before.mode:
+            self.status = f"Mode: {snap.mode.label}"
         if snap.error and snap.error != before.error:
             self.status = f"Error: {snap.error}"
         elif snap.status is Status.ENDED and before.status is not Status.ENDED:
@@ -302,8 +324,7 @@ class TUI:
         self._extend_radio()
 
     def _play(self, tracks: list[Track], index: int = 0) -> None:
-        self._radio_token += 1
-        self._radio_seed = None
+        self._play_token += 1
         self.status = f"Playing {tracks[index].display_title()}"
         self.player.play(tracks, index)
 
@@ -312,20 +333,23 @@ class TUI:
         snap = self.snap
         if snap.status not in (Status.LOADING, Status.PLAYING) or not snap.tracks:
             return
-        if len(snap.tracks) - snap.index > _RADIO_REFILL or snap.tracks[-1].id == self._radio_seed:
+        seed = (snap.session, snap.tracks[-1].id)
+        if len(snap.tracks) - snap.index > _RADIO_REFILL:
             return
-        seed = self._radio_seed = snap.tracks[-1].id
-        token = self._radio_token
+        if seed == self._radio_seed and not 0 < self._radio_retry <= time.monotonic():
+            return
+        self._radio_seed, self._radio_retry = seed, 0.0
 
         def done(tracks: list[Track] | None, failure: Exception | None) -> None:
-            if token != self._radio_token:
+            if seed != self._radio_seed:
                 return
             if failure is not None:
                 self.status = f"Radio unavailable: {failure}"
+                self._radio_retry = time.monotonic() + _RADIO_RETRY
             elif tracks:
-                self.player.append(tracks)
+                self.player.append(tracks, snap.session)
 
-        self._background(lambda: self.client.radio(seed), done)
+        self._background(lambda: self.client.radio(seed[1]), done)
 
     # -- Input -----------------------------------------------------------
 
@@ -336,7 +360,10 @@ class TUI:
             self._prompt_key(key)
             return
         if self.help:
-            self.help = False
+            if step := _SCROLL.get(key):
+                self.help_scroll += step
+            else:
+                self.help = False
             return
         if action := _KEYS.get(key):
             action(self)
@@ -360,6 +387,7 @@ class TUI:
         self.tab = Tab.SEARCH
         del self.views[Tab.SEARCH][1:]
         self.view.empty = f"No results for '{query}'."
+        self.view.show([])  # or Enter would play a result of the last search
         self._load(self.view, f"Searching for '{query}'...", lambda: self.client.search(query), "{n} results")
 
     def activate(self) -> None:
@@ -370,7 +398,7 @@ class TUI:
             self._open_playlist(item)
         elif isinstance(item, Track):
             if self.tab is Tab.QUEUE:
-                self.player.jump(self.view.selected)
+                self.player.jump(self.view.selected, item.id)
             else:
                 self._play([item])
 
@@ -398,11 +426,11 @@ class TUI:
         if not isinstance(item, Playlist):
             return
         self.status = f"Loading {item.title}..."
-        self._radio_token += 1
-        token = self._radio_token
+        self._play_token += 1
+        token = self._play_token
 
         def done(tracks: list[Track] | None, failure: Exception | None) -> None:
-            if token != self._radio_token:  # something else was started meanwhile
+            if token != self._play_token:  # something else was started meanwhile
                 return
             if failure is not None:
                 self.status = f"Error: {failure}"
@@ -418,7 +446,8 @@ class TUI:
         if 0 <= index < len(self.snap.tracks):
             track = self.snap.tracks[index]
             self.player.remove(index, track.id)
-            self.status = f"Removed {track.display_title()}"
+            self._removing = track
+            self.status = f"Removing {track.display_title()}..."
         else:
             self.status = "No upcoming track to remove."
 
@@ -431,15 +460,14 @@ class TUI:
         def done(path: Path | None, failure: Exception | None) -> None:
             self.status = f"Not saved: {failure}" if failure is not None else f"Saved {path}"
 
-        self._background(lambda: self.downloader.save(track, _MUSIC_DIR), done)
+        self._saves = [t for t in self._saves if t.is_alive()]
+        self._saves.append(self._background(lambda: self.downloader.save(track, _MUSIC_DIR, self._closing), done))
 
     def cycle_mode(self) -> None:
-        mode = self.snap.mode.following()
-        self.player.set_mode(mode)
-        self.status = f"Mode: {mode.label}"
+        self.player.cycle_mode()
 
     def stop(self) -> None:
-        self._radio_token += 1
+        self._play_token += 1
         self.player.stop()
         self.status = "Stopped."
 
@@ -448,8 +476,12 @@ class TUI:
 
     def _account(self, action: str) -> None:
         if action == "open":
-            self.auth.open_browser_for_login()
-            self.status = "Opened YouTube Music in your browser."
+            opened = self.auth.open_browser_for_login()
+            self.status = (
+                "Opened YouTube Music in your browser."
+                if opened
+                else "Couldn't open a browser. Go to https://music.youtube.com and sign in."
+            )
         elif action == "logout":
             self.auth.logout()
             self._login_changed()
@@ -488,8 +520,7 @@ class TUI:
         else:
             self._draw_header()
             if self.help:
-                for i, line in enumerate(_HELP.splitlines()[: rows - 7]):
-                    self._put(3 + i, "  " + line)
+                self._draw_help(3, rows - 8)
             else:
                 self._draw_list(3, rows - 8)
             self._draw_player(rows)
@@ -511,6 +542,15 @@ class TUI:
                 for i, (tab, name) in enumerate(_TAB_NAMES.items())
             )
         self._put(1, tabs, curses.color_pair(Color.FRAME) | curses.A_REVERSE)
+
+    def _draw_help(self, top: int, height: int) -> None:
+        lines = _HELP.splitlines()
+        most = max(0, len(lines) - height)
+        self.help_scroll = max(0, min(self.help_scroll, most))
+        for i, line in enumerate(lines[self.help_scroll : self.help_scroll + height]):
+            self._put(top + i, "  " + line)
+        if most:
+            self._put(top - 1, "  Up/Down for more, any other key to close", curses.color_pair(Color.WARN))
 
     def _draw_list(self, top: int, height: int) -> None:
         view = self.view
@@ -575,9 +615,15 @@ def _open_prompt(tui: TUI) -> None:
 
 
 def _open_help(tui: TUI) -> None:
-    tui.help = True
+    tui.help, tui.help_scroll = True, 0
 
 
+_SCROLL: dict[str | int, int] = {
+    **dict.fromkeys((curses.KEY_UP, "k", "K"), -1),
+    **dict.fromkeys((curses.KEY_DOWN, "j", "J"), 1),
+    curses.KEY_PPAGE: -10,
+    curses.KEY_NPAGE: 10,
+}
 _BINDINGS: list[tuple[tuple[str | int, ...], Callable[[TUI], Any]]] = [
     (("q", "Q"), TUI.quit),
     (("?",), _open_help),
@@ -648,9 +694,10 @@ def run(mode: PlaybackMode = PlaybackMode.NO_MIX) -> int:
     auth = AuthManager()
     ui: list[TUI] = []  # the player exists before the interface does
     player = None
+    stop_keys = None
     try:
         player = Player(downloader, cache, mode, on_change=lambda s: ui[0].post(ui[0].on_player, s) if ui else None)
-        mediakeys.listen(player)
+        stop_keys = mediakeys.listen(player)
         started = player
 
         def session(screen: Any) -> None:
@@ -664,6 +711,8 @@ def run(mode: PlaybackMode = PlaybackMode.NO_MIX) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        if stop_keys:
+            stop_keys()
         if player:
             player.close()
         if ui:

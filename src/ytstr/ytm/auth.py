@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import subprocess
+import tempfile
 import webbrowser
 from pathlib import Path
 
@@ -109,17 +110,20 @@ class AuthManager:
                 valid = "SID" in data.get("cookie", "") or bool(data.get("access_token"))
                 self._checked = (mtime, valid)
             return self._checked[1]
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, TypeError):
             return False
 
     def _write(self, data: dict) -> None:
         """Save credentials, readable only by the user."""
         self.auth_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.auth_path.with_suffix(".tmp")
-        tmp.unlink(missing_ok=True)
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4)
-        os.replace(tmp, self.auth_path)
+        fd, tmp = tempfile.mkstemp(dir=self.auth_path.parent, prefix=".auth-")  # created with mode 0600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4)
+            os.replace(tmp, self.auth_path)
+        except BaseException:
+            os.unlink(tmp)
+            raise
         self._checked = None
 
     def get_auth_filepath(self) -> str | None:

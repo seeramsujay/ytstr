@@ -8,6 +8,7 @@ import pytest
 from ytstr.core.types import PlaybackMode, Playlist, Section, Track
 from ytstr.playback.player import Snapshot, Status
 from ytstr.ui import tui as tui_module
+from ytstr.ui.text import width
 from ytstr.ui.tui import TUI, Header, Tab, View
 from ytstr.ytm.client import YouTubeMusicError
 
@@ -29,6 +30,7 @@ class FakeScreen:
 
     def addstr(self, y, x, text, attr=0):
         assert 0 <= y < self.rows
+        assert x >= 0 and x + width(text) <= self.cols
         assert "\n" not in text
         old = self.lines.get(y, "").ljust(x)
         self.lines[y] = old[:x] + text + old[x + len(text) :]
@@ -100,6 +102,24 @@ def ui(monkeypatch):
     app.close()
 
 
+@pytest.fixture
+def jobs(ui):
+    """Background work, which runs only when told to."""
+
+    class Jobs(list):
+        def finish(self, index):
+            work, done = self[index]
+            try:
+                result, failure = work(), None
+            except Exception as e:
+                result, failure = None, e
+            done(result, failure)
+
+    held = Jobs()
+    ui._background = lambda work, done: held.append((work, done))
+    return held
+
+
 def settle(app, check=lambda: True):
     """Wait for background work to be delivered."""
     deadline = time.monotonic() + 3
@@ -155,24 +175,43 @@ def test_enter_plays_a_track_and_its_radio_follows(ui):
     assert ui.player.calls == [("play", [SONGS[0]], 0)]
     ui.on_player(playing(tracks=SONGS[:1]))
     settle(ui, lambda: len(ui.player.calls) == 2)
-    assert ui.player.calls[1] == ("append", SONGS[8:])
+    assert ui.player.calls[1] == ("append", SONGS[8:], 0)
 
 
-def test_late_radio_for_something_else_is_ignored(ui):
-    ui._play([SONGS[0]])
+def test_radio_is_tied_to_the_queue_it_was_for(ui, jobs):
+    """The player drops it if that queue is gone; see test_player.py."""
+    ui.on_player(playing(tracks=SONGS[:1], session=1))
+    ui._play([SONGS[1]])
+    jobs.finish(0)
+    assert ui.player.calls[-1] == ("append", SONGS[8:], 1)
+    ui.on_player(playing(tracks=SONGS[1:2], session=2))
+    jobs.finish(1)
+    assert ui.player.calls[-1] == ("append", SONGS[8:], 2)
+
+
+def test_failed_radio_is_retried_after_a_while(ui, jobs, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(tui_module.time, "monotonic", lambda: now)
+    ui.client.fail = "no network"
     ui.on_player(playing(tracks=SONGS[:1]))
-    ui.stop()
-    time.sleep(0.1)
-    ui._drain()
-    assert not [c for c in ui.player.calls if c[0] == "append"]
+    jobs.finish(0)
+    assert "no network" in ui.status
+    now += 29
+    ui._extend_radio()
+    assert len(jobs) == 1
+    now += 2
+    ui._extend_radio()
+    ui._extend_radio()
+    assert len(jobs) == 2
 
 
-def test_radio_is_not_refetched_for_the_same_track(ui):
+def test_radio_is_not_refetched_for_the_same_track(ui, jobs):
     fetched = []
     ui.client.radio = lambda seed: fetched.append(seed) or []
     for _ in range(5):
         ui.on_player(playing(tracks=SONGS[:1]))
-    time.sleep(0.1)
+    assert len(jobs) == 1
+    jobs.finish(0)
     assert fetched == ["t0"]
 
 
@@ -187,13 +226,14 @@ def test_playlist_opens_and_backs_out(ui):
     assert ui.view.current == Playlist("PL1", "Road trip", "3")
 
 
-def test_backing_out_while_loading_discards_the_result(ui):
+def test_backing_out_while_loading_discards_the_result(ui, jobs):
     press(ui, "2")
-    settle(ui)
+    jobs.finish(0)
     press(ui, "\n", "\x1b")
-    time.sleep(0.1)
-    ui._drain()
+    status = ui.status
+    jobs.finish(1)
     assert ui.view.items == [Playlist("PL1", "Road trip", "3")]
+    assert ui.status == status
 
 
 def test_shift_p_plays_a_whole_playlist(ui):
@@ -223,13 +263,25 @@ def test_typing_a_search_does_not_trigger_shortcuts(ui):
     assert ui.prompt is None
 
 
-def test_newer_search_wins(ui):
-    ui.client.search = lambda q: time.sleep(0.15 if q == "slow" else 0) or [Track(id=q)]
+def test_newer_search_wins(ui, jobs):
+    ui.client.search = lambda q: [Track(id=q)]
     ui.search("slow")
     ui.search("fast")
-    time.sleep(0.3)
-    ui._drain()
+    jobs.finish(1)
     assert ui.view.items == [Track(id="fast")]
+    jobs.finish(0)
+    assert ui.view.items == [Track(id="fast")]
+
+
+def test_results_of_the_last_search_cannot_be_played_while_searching(ui, jobs):
+    ui.search("one")
+    jobs.finish(0)
+    ui.search("two")
+    press(ui, "\n")
+    assert ui.player.calls == []
+    ui.client.fail = "no network"
+    jobs.finish(1)
+    assert ui.view.items == []
 
 
 def test_queue_tab(ui):
@@ -237,7 +289,7 @@ def test_queue_tab(ui):
     press(ui, "u")
     assert ui.view.selected == 2
     press(ui, "j", "j", "\n")
-    assert ui.player.calls[-1] == ("jump", 4)
+    assert ui.player.calls[-1] == ("jump", 4, "t4")
     press(ui, "d")
     assert ui.player.calls[-1] == ("remove", 4, "t4")
 
@@ -260,7 +312,7 @@ def test_d_elsewhere_removes_the_upcoming_track(ui):
         (curses.KEY_RIGHT, ("seek", 5)),
         ("[", ("seek", -30)),
         ("9", ("adjust_volume", -5)),
-        ("m", ("set_mode", PlaybackMode.LIGHT_MIX)),
+        ("m", ("cycle_mode",)),
         ("x", ("stop",)),
     ],
 )
@@ -291,7 +343,7 @@ def test_logout_discards_personal_data(ui):
 
 def test_save_reports_success_and_failure(ui, tmp_path):
     class Saver:
-        def save(self, track, directory):
+        def save(self, track, directory, cancel):
             if track.id == "t1":
                 raise OSError("disk full")
             return tmp_path / "x.opus"
@@ -330,3 +382,56 @@ def test_needs_a_terminal(monkeypatch, capsys):
     monkeypatch.setattr(tui_module.sys.stdin, "isatty", lambda: False)
     assert tui_module.run() == 1
     assert "needs a terminal" in capsys.readouterr().err
+
+
+def test_removal_is_reported_once_it_happens(ui):
+    ui.on_player(playing(index=0))
+    press(ui, "d", "d")
+    assert ui.status == "Removing Song 1..."
+    ui.on_player(playing(index=0, tracks=[SONGS[0], *SONGS[2:]]))
+    assert ui.status == "Removed Song 1"
+
+
+def test_mode_is_reported_once_it_changes(ui):
+    ui.on_player(playing(mode=PlaybackMode.STREAM))
+    assert ui.status == "Mode: Stream"
+
+
+def test_all_help_can_be_read_on_a_small_terminal(ui):
+    ui.screen = FakeScreen(24, 80)
+    press(ui, "?")
+    seen = ""
+    for _ in range(10):
+        ui._draw()
+        seen += ui.screen.text
+        press(ui, curses.KEY_DOWN)
+    assert "quit" in seen.split("Enter play")[-2]
+    assert all(line.strip() in seen for line in tui_module._HELP.splitlines())
+    press(ui, "x")
+    assert not ui.help
+    assert ui.player.calls == []
+
+
+def test_browser_that_cannot_be_opened(ui):
+    ui.auth.open_browser_for_login = lambda: False
+    ui._account("open")
+    assert "Couldn't open a browser" in ui.status
+
+
+def test_closing_abandons_saves_and_never_writes_to_the_closed_pipe(monkeypatch):
+    app = TUI(FakeScreen(), FakePlayer(), None, FakeAuth(), FakeClient())
+    stopped = []
+
+    class Saver:
+        def save(self, track, directory, cancel):
+            assert cancel.wait(5)
+            stopped.append(track)
+
+    app.downloader = Saver()
+    app.view.items = SONGS[:1]
+    press(app, "s")
+    written = []
+    monkeypatch.setattr(tui_module.os, "write", lambda fd, data: written.append(fd))
+    app.close()
+    assert stopped == SONGS[:1]
+    assert written == []

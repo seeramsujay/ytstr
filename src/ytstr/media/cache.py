@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import re
 import shutil
@@ -34,13 +35,16 @@ class AudioCache:
 
     def __init__(self, root: Path = CACHE_DIR, limit: int = CACHE_LIMIT_BYTES):
         self.limit = limit
+        self.keep: frozenset[str] = frozenset()  # tracks in use, which must not be evicted
         self.dir = root / "audio"
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in root.glob("staging-*"):  # left behind by a session that was killed
             with contextlib.suppress(OSError):
-                if time.time() - stale.stat().st_mtime > 86400:
+                if time.time() - stale.stat().st_mtime > 86400 and (fd := _lock(stale)) is not None:
                     shutil.rmtree(stale, ignore_errors=True)
+                    os.close(fd)
         self.staging = Path(tempfile.mkdtemp(prefix="staging-", dir=root))
+        self._staging_lock = _lock(self.staging)  # tells other sessions that this one is alive
 
     def get(self, track_id: str) -> Path | None:
         """Path of a cached track, marking it recently used."""
@@ -53,9 +57,10 @@ class AudioCache:
         return None
 
     def put(self, track_id: str, staged: Path) -> Path:
-        """Move a finished download into the cache."""
+        """Move a finished download into the cache, making room for it."""
         dest = self.dir / f"{safe_filename(track_id)}{staged.suffix}"
         os.replace(staged, dest)
+        self.trim(self.keep | {track_id})
         return dest
 
     def discard(self, track_id: str) -> None:
@@ -83,6 +88,20 @@ class AudioCache:
 
     def close(self) -> None:
         shutil.rmtree(self.staging, ignore_errors=True)
+        if self._staging_lock is not None:
+            os.close(self._staging_lock)
+            self._staging_lock = None
+
+
+def _lock(directory: Path) -> int | None:
+    """Lock a directory until the returned descriptor is closed. None if it is already locked."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
 
 
 def _glob_escape(s: str) -> str:
