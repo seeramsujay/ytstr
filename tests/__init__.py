@@ -1,1 +1,0 @@
-"""ytstr test package."""

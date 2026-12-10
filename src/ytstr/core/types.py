@@ -1,23 +1,42 @@
-"""
-Data models, enums, and types used across ytstr.
-"""
+"""Data types shared across ytstr."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
 
 
-class PlaybackMode(str, Enum):
-    """Playback and mixing modes."""
+class PlaybackMode(Enum):
+    """How tracks are fetched and joined."""
 
-    AUTO_DJ = "auto_dj"  # Spectral-energy auto transition engine
-    LIGHT_MIX = "light_mix"  # Fast equal-power crossfade
-    NO_MIX = "no_mix"  # Direct sequential playback (lowest RAM & CPU)
-    STREAM = "stream"  # Zero-download direct streaming via mpv
+    NO_MIX = "no_mix"  # plain gapless playback
+    LIGHT_MIX = "light_mix"  # equal-power crossfade
+    STREAM = "stream"  # like NO_MIX, but never writes to disk
+    AUTO_DJ = "auto_dj"  # transition chosen to suit each pair of tracks
+
+    @property
+    def label(self) -> str:
+        return _MODE_LABELS[self]
+
+    @property
+    def mixes(self) -> bool:
+        """Whether tracks are blended into one another."""
+        return self in (PlaybackMode.AUTO_DJ, PlaybackMode.LIGHT_MIX)
+
+    def following(self) -> "PlaybackMode":
+        """The mode after this one, for cycling through them."""
+        modes = list(PlaybackMode)
+        return modes[(modes.index(self) + 1) % len(modes)]
 
 
-class TransitionType(str, Enum):
-    """Psychoacoustic DJ transition styles."""
+_MODE_LABELS = {
+    PlaybackMode.NO_MIX: "Direct",
+    PlaybackMode.LIGHT_MIX: "Light Mix",
+    PlaybackMode.STREAM: "Stream",
+    PlaybackMode.AUTO_DJ: "Auto-DJ",
+}
+
+
+class TransitionType(Enum):
+    """DJ transition styles."""
 
     FADE = "fade"
     BLEND = "blend"
@@ -29,38 +48,38 @@ class TransitionType(str, Enum):
     TAPE_STOP = "tape_stop"
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class Track:
-    """Represents a playable YouTube / YouTube Music track."""
+    """A YouTube or YouTube Music track."""
 
     id: str
     title: str = "Unknown Title"
-    artist: Optional[str] = None
-    duration_sec: float = 0.0
-    url: Optional[str] = None
-    file_path: Optional[str] = None
-    stream_url: Optional[str] = None
-    thumbnail_url: Optional[str] = None
+    artist: str | None = None
+    duration_sec: float = 0.0  # 0 when unknown
 
     @property
     def web_url(self) -> str:
-        """Full web URL to the YouTube video."""
-        if self.url:
-            return self.url
         return f"https://www.youtube.com/watch?v={self.id}"
 
     def display_title(self) -> str:
-        """User-friendly title with artist if present."""
-        clean_title = self.title or "Unknown Title"
-        if self.artist:
-            return f"{self.artist} - {clean_title}"
-        return clean_title
+        # Plenty of YouTube titles already begin with the artist.
+        if not self.artist or self.title.lower().startswith(self.artist.lower()):
+            return self.title
+        return f"{self.artist} - {self.title}"
 
 
-@dataclass
-class DJTransitionResult:
-    """Result of computing a transition between two audio segments."""
+@dataclass(frozen=True, slots=True)
+class Playlist:
+    """A playlist or album whose tracks have not been loaded yet."""
 
-    transition_type: TransitionType
-    effective_duration_ms: int
-    rule_reason: str = ""
+    id: str
+    title: str
+    count: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Section:
+    """A titled group of tracks and playlists, as on the home feed."""
+
+    title: str
+    items: list[Track | Playlist] = field(default_factory=list)

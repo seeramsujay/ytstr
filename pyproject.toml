@@ -8,7 +8,7 @@ version = "2.1.0"
 description = "High-Speed YouTube & YouTube Music Audio Streamer with Auto-DJ, Low-RAM Direct Streaming, and Interactive TUI"
 readme = "README.md"
 license = "GPL-3.0-or-later"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
     { name = "Sujay Seeram" }
 ]
@@ -22,26 +22,19 @@ classifiers = [
 ]
 
 dependencies = [
-    "yt-dlp>=2024.3.10",
-    "pydub>=0.25.1",
+    "yt-dlp[default]>=2025.11.12",
     "ytmusicapi>=1.8.0",
-    "pynput>=1.7.6",
-    "audioop-lts>=0.2.2; python_version >= '3.13'",
 ]
 
 [project.optional-dependencies]
 media-keys = [
     "pynput>=1.7.6",
 ]
-dev = [
-    "pytest>=8.0.0",
-    "pytest-cov>=4.1.0",
-]
 
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
-    "pytest-cov>=4.1.0",
+    "ruff>=0.9.0",
 ]
 
 [project.scripts]
@@ -55,24 +48,12 @@ packages = ["src/ytstr"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-v --strict-markers"
-filterwarnings = ["ignore::DeprecationWarning"]
-
-[tool.black]
-line-length = 120
-target-version = ['py312']
-exclude = '''
-/(
-    \.git
-  | \.venv
-  | node_modules
-)/
-'''
+addopts = "--strict-markers"
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
 ignore = ["E501"]

@@ -10,14 +10,13 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/seeramsujay/ytstr?style=flat-square&color=00f5d4)](https://github.com/seeramsujay/ytstr/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
-[![Python: >=3.9](https://img.shields.io/badge/Python->=3.9-3776ab.svg?style=flat-square&logo=python&logoColor=white)](https://python.org)
-[![RAM Footprint: <30MB](https://img.shields.io/badge/RAM%20Peak-<30MB-brightgreen?style=flat-square&logo=speedtest&logoColor=white)](https://github.com/seeramsujay/ytstr#benchmarks)
+[![Python: >=3.10](https://img.shields.io/badge/Python->=3.10-3776ab.svg?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Backend: mpv](https://img.shields.io/badge/Engine-Direct%20MPV-800080?style=flat-square)](https://mpv.io)
 [![Installer: One-Line](https://img.shields.io/badge/Install-1--Liner-orange?style=flat-square)](https://github.com/seeramsujay/ytstr#installation)
 
-**A high-performance YouTube & YouTube Music audio streamer and automated DJ engine designed for weak desktops and power users alike.**
+**A fast, lightweight YouTube and YouTube Music player for the terminal, with automatic DJ mixing.**
 
-[Installation](#-installation) • [Key Features](#-key-features) • [Interactive TUI](#-interactive-tui) • [Keybindings](#-keybindings) • [Benchmarks](#-memory-benchmarks) • [Releases](https://github.com/seeramsujay/ytstr/releases)
+[Installation](#-installation) • [Key Features](#-key-features) • [Interactive TUI](#-interactive-tui) • [Keybindings](#-keybindings) • [Memory](#-memory-use) • [Releases](https://github.com/seeramsujay/ytstr/releases)
 
 </div>
 
@@ -26,24 +25,24 @@
 ## ✨ Overview
 
 `ytstr` delivers an uncompromising audio experience right from your **macOS or Linux** terminal:
-- **Ultra-Low Resource Footprint**: Engineered with strict memory boundaries (< 30 MB peak RAM) using direct MPV IPC streaming, zero unnecessary disk churn, and bounded sliding-window caches.
+- **Light on resources**: audio is played by mpv straight from the source and never passes through Python. See [memory use](#-memory-use).
 - **Interactive Curses TUI**: Effortlessly browse personalized YouTube Music feeds, library playlists, liked songs, live continuous radio queues, and search directly inside a rich terminal interface.
 - **1-Click Browser Authentication**: Seamlessly authenticates with your active YouTube Music account from **Zen Browser**, **Firefox**, **Chrome**, **Brave**, **LibreWolf**, or **Edge**—no manual cookie exports or header pasting required.
-- **Spectral Auto-DJ & Micro-Mixing**: An intelligent decision engine analyzing RMS, sub-bass (< 250 Hz), treble (> 2 kHz), and energy to execute 8 dynamic psychoacoustic transitions (Bass Swaps, Filter Washes, Tape Stops, Dynamic Rises, and Melts).
+- **Auto-DJ**: compares loudness, bass and treble where two tracks meet, and picks one of 8 transitions to suit (bass swap, filter wash, tape stop, rise, melt and more).
 
 ---
 
 ## ⚡ Installation
 
 ### 1. One-Line Script (Recommended)
-Installs system dependencies check, builds the environment via `uv`, adds standalone binaries to `~/.local/bin/`, and automatically configures your shell `$PATH`:
+Needs `mpv` and `ffmpeg`, and [Deno](https://deno.com) or Node.js for full YouTube support. Sets up the environment with `uv`, adds `ytstr` to `~/.local/bin/`, and puts that on your `$PATH`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/seeramsujay/ytstr/master/install.sh | bash
 ```
 
-### 2. Standalone Binary (Zero Python Runtime Needed)
-Download the single standalone ELF binary from the [Latest Release](https://github.com/seeramsujay/ytstr/releases):
+### 2. Standalone Binary (no Python needed)
+Has the same requirements. Download from the [Latest Release](https://github.com/seeramsujay/ytstr/releases):
 
 ```bash
 curl -L -o ytstr https://github.com/seeramsujay/ytstr/releases/latest/download/ytstr
@@ -101,7 +100,7 @@ ytstr
 | <kbd>↑</kbd> / <kbd>↓</kbd> or <kbd>k</kbd> / <kbd>j</kbd> | **Navigate** | Move cursor up / down through track or playlist lists |
 | <kbd>Enter</kbd> | **Play / Open** | Start track & spawn infinite radio / Drill into playlist |
 | <kbd>Backspace</kbd> / <kbd>Esc</kbd> | **Back** | Exit playlist drilldown back to playlist list |
-| <kbd>Shift</kbd> + <kbd>P</kbd> | **Play Playlist** | Queue and play entire selected playlist directly |
+| <kbd>Shift</kbd> + <kbd>P</kbd> | **Play Playlist** | Play the whole selected playlist; inside one, play on from the selected track |
 | <kbd>Space</kbd> | **Play / Pause** | Toggle playback pause / resume |
 | <kbd>←</kbd> / <kbd>→</kbd> or <kbd>h</kbd> / <kbd>l</kbd> | **Seek (5s)** | Fast-forward or rewind current track by 5 seconds (MPV style) |
 | <kbd>[</kbd> / <kbd>]</kbd> | **Seek (30s)** | Fast-forward or rewind current track by 30 seconds |
@@ -112,22 +111,32 @@ ytstr
 | <kbd>9</kbd> / <kbd>0</kbd> or <kbd>-</kbd> / <kbd>+</kbd> | **Volume** | Step volume down / up by 5% |
 | <kbd>/</kbd> | **Search** | Open instant search prompt across YouTube Music catalog |
 | <kbd>r</kbd> | **Start Radio** | Force seed a brand new radio station from highlighted track |
-| <kbd>m</kbd> | **Cycle Mode** | Switch between Direct Low-RAM → Light Mix → Stream → Auto-DJ |
-| **Media Keys** | **Hardware Controls** | Top-row keyboard keys: Play/Pause, Next Track, Prev Track, Volume |
+| <kbd>m</kbd> | **Cycle Mode** | Direct → Light Mix → Stream → Auto-DJ |
+| <kbd>s</kbd> | **Save** | Save the selected track to `~/Music` |
+| <kbd>x</kbd> | **Stop** | Stop playback |
+| <kbd>?</kbd> | **Help** | Show all keys |
+| **Media Keys** | **Hardware Controls** | Play/Pause, Next, Previous (Linux, with the `media-keys` extra; `YTSTR_MEDIA_KEYS=0` disables) |
 | <kbd>q</kbd> | **Quit** | Cleanly terminate playback and exit |
 
 ---
 
-## 📊 Memory Benchmarks
+## 📊 Memory Use
 
-All modes were audited with peak Resident Set Size (RSS) monitoring under continuous audio playback:
+Resident memory while playing, measured on Linux (Python 3.12, mpv 0.37):
 
-| Playback Mode | Previous Architecture | **ytstr v2.1.0 (Optimized)** | Efficiency Gain |
-| :--- | :---: | :---: | :---: |
-| **Direct No-Mix (`--no-mix`)** | 114.3 MB | **29.9 MB** | **-73.8% RAM** |
-| **Direct Stream (`--stream`)** | N/A | **29.6 MB** | **Zero Disk Writes** |
-| **Light Mix (`--light-mix`)** | 110.9 MB | **30.1 MB** | **-72.9% RAM** |
-| **Spectral Auto-DJ** | 111.5 MB | **29.8 MB** | **-73.2% RAM** |
+| Process | Before | Now |
+| :--- | :---: | :---: |
+| ytstr, interactive | 98 MB | **50 MB** |
+| ytstr, command line | – | **20 MB** |
+| mpv | 59 MB | 61–72 MB |
+
+Looking up a track also runs yt-dlp for a second or two (about 60 MB), all of
+which is released when it exits.
+
+Downloaded tracks are kept in `~/.cache/ytstr`. Beyond 200 MB, the oldest are
+removed first, except for the current track and the two after it. Set
+`YTSTR_CACHE_MB` to change the limit. With `--stream`, only tracks you save are
+written to disk.
 
 ---
 
@@ -136,19 +145,19 @@ All modes were audited with peak Resident Set Size (RSS) monitoring under contin
 Prefer a command-line one-liner without launching the TUI? `ytstr` provides a fast CLI:
 
 ```bash
-# Stream by search query in Direct Low-RAM mode (ideal for low-spec systems)
+# Play search results without mixing (lightest on CPU)
 ytstr "synthwave chill mix" --no-mix
 
 # Direct HTTPS stream with zero disk writes
 ytstr "lofi hip hop radio" --stream
 
-# Auto-DJ mode with psychoacoustic spectral transitions
+# Auto-DJ mode (the default)
 ytstr "https://www.youtube.com/playlist?list=PL4fGSI1pDJn5kI81J1fYWK5eZRl1zJ5kM"
 
 # Fast equal-power crossfade (Light Mix)
 ytstr "cyberpunk 2077 ambient" --light-mix
 
-# Save tracks file-by-file into ~/Music while playing
+# Save tracks while playing
 ytstr "chill hop essentials" --save ~/Music/ytstr
 
 # List or manage saved playlist shortcuts
@@ -162,21 +171,31 @@ ytstr --remove 1
 ## 🏗️ Architecture
 
 ```
-ytstr/
-├── src/ytstr/
-│   ├── cli.py             # CLI parser and command router
-│   ├── config.py          # Paths, defaults, and styling
-│   ├── core/              # Player coordinator and playlist management
-│   ├── dsp/               # Audio filters, equal-power curves, energy analysis
-│   ├── downloader/        # yt-dlp wrapper and bounded cache manager
-│   ├── engine/            # Spectral transition decision engine
-│   ├── playback/          # Direct MPV IPC controller and DJ player
-│   ├── ui/                # Curses TUI, input listener, and status rendering
-│   └── ytm/               # 1-Click browser auth and YouTube Music API client
-├── tests/                 # Comprehensive test suite (36 unit & integration tests)
-├── assets/                # Visual assets and vector banners
-├── install.sh             # Universal single-script installer
-└── build.sh               # Standalone binary compiler (PyInstaller)
+src/ytstr/
+├── cli.py              # Command-line options
+├── playback/
+│   ├── player.py       # The queue, prefetching and mixing; used by both interfaces
+│   └── mpv.py          # Runs and talks to mpv
+├── media/
+│   ├── ytdlp.py        # Runs yt-dlp to find, stream and download tracks
+│   └── cache.py        # Size-bounded cache on disk
+├── audio/
+│   ├── analysis.py     # Picks a transition
+│   └── mix.py          # Renders it with ffmpeg
+├── ui/                 # Interactive (tui.py) and plain (console.py) interfaces
+└── ytm/                # YouTube Music login and browsing
+```
+
+mpv plays every track from its original file or URL. To mix two tracks, ffmpeg
+renders only the few seconds where they overlap, and mpv is told to play: first
+track up to that point, then the rendered overlap, then the rest of the second.
+
+### Development
+
+```bash
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
 ```
 
 ---
