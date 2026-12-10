@@ -10,6 +10,7 @@ import select
 import signal
 import sys
 import termios
+import time
 import tty
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -29,6 +30,30 @@ _KEY = re.compile(r"\x1b(?:\[|O)[0-9;]*[A-Za-z~]|.", re.DOTALL)
 def split_keys(data: str) -> list[str]:
     """Split raw terminal input into key presses."""
     return _KEY.findall(data)
+
+
+class KeyDecoder:
+    """Splits terminal input that may arrive in pieces into key presses."""
+
+    def __init__(self) -> None:
+        self._partial = ""  # the start of an escape sequence
+        self._expiry = 0.0
+
+    def feed(self, data: str, now: float) -> list[str]:
+        data = self._partial + data
+        complete = _PARTIAL.sub("", data)
+        self._partial = data[len(complete) :]
+        self._expiry = now + _ESC_TIMEOUT
+        return split_keys(complete)
+
+    def timeout(self, now: float) -> float | None:
+        """How long to wait for the rest of an escape sequence, if one has started."""
+        return max(0.0, self._expiry - now) if self._partial else None
+
+    def expire(self, now: float) -> None:
+        """Nothing more has arrived. After a while, that means it was the Esc key, which does nothing."""
+        if now >= self._expiry:
+            self._partial = ""
 
 
 def key_bindings(player: Player) -> dict[str, Callable[[], None]]:
@@ -124,27 +149,24 @@ def _loop(player: Player, wake_r: int) -> int:
     shown: tuple[str, int] | None = None
     last_error = ""
     started = False
-    typed = ""  # the start of an escape sequence, the rest of which is yet to arrive
+    decoder = KeyDecoder()
     with _raw_input() as keyboard:
         sources = [wake_r] if keyboard is None else [wake_r, keyboard]
         while True:
-            ready, _, _ = select.select(sources, [], [], _ESC_TIMEOUT if typed else None)
+            ready, _, _ = select.select(sources, [], [], decoder.timeout(time.monotonic()))
             if wake_r in ready:
                 os.read(wake_r, 4096)
             if keyboard in ready:
                 data = os.read(keyboard, 256)
                 if not data:
                     return 0
-                typed += data.decode("utf-8", "replace")
-                complete = _PARTIAL.sub("", typed)
-                typed = typed[len(complete) :]
-                for key in split_keys(complete):
+                for key in decoder.feed(data.decode("utf-8", "replace"), time.monotonic()):
                     if key in "qQ":
                         return 0
                     if action := keys.get(key):
                         action()
-            elif not ready:
-                typed = ""  # just the Esc key, which does nothing
+            else:
+                decoder.expire(time.monotonic())
 
             snap = player.snapshot
             started = started or snap.status is not Status.IDLE

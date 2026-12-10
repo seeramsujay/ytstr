@@ -125,6 +125,7 @@ class Player:
         self._dropped: _Entry | None = None  # last entry taken back out of mpv
         self._retried = False
         self._failures = 0
+        self._gave_up = False  # whether the queue ended because its last tracks would not play
         self._settled = False
         self._visit = 0  # changes whenever we cut to a track
         self._session = 0
@@ -274,7 +275,7 @@ class Player:
             if t.id not in known:
                 known.add(t.id)
                 self._tracks.append(t)
-        if self._status is Status.ENDED and not self._error:
+        if self._status is Status.ENDED and not self._gave_up:
             self._do_jump(self._index + 1)  # they were wanted a moment ago
         self._pump()
 
@@ -324,7 +325,7 @@ class Player:
         self._index = index
         self._status = Status.LOADING
         self._error = ""
-        self._retried = False
+        self._retried = self._gave_up = False
         track = self._tracks[index]
         self._failed -= {("url", track.id), ("file", track.id)}
         # Don't prefetch for tracks the user is only skipping past.
@@ -404,6 +405,7 @@ class Player:
             self._goto(self._index + 1)
         else:
             self._finish_queue()
+            self._gave_up = bool(error)
         if error:
             self._error = f"{track.display_title()}: {error}"
 
@@ -412,6 +414,10 @@ class Player:
     def _on_mpv(self, ev: dict[str, Any]) -> None:
         name, entry_id = ev.get("event"), ev.get("playlist_entry_id")
         if name == "property-change" and ev.get("name") == "pause":
+            elapsed, total, when = self._position
+            if when:  # count time up to now at the old rate, and from now on at the new one
+                now = time.monotonic()
+                self._position = (elapsed if self._paused else elapsed + now - when, total, now)
             self._paused = bool(ev.get("data"))
         elif name == "start-file":
             if self._next and entry_id == self._next.id:

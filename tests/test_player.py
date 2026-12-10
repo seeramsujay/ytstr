@@ -497,3 +497,31 @@ def test_cancelled_mix_stops_between_steps(monkeypatch, tmp_path):
     monkeypatch.setattr(player_module, "probe_duration", lambda path: cancel.set() or 100.0)
     with pytest.raises(Cancelled):
         player_module._render(tmp_path, tmp_path, False, 3.0, tmp_path / "x.wav", cancel)
+
+
+def test_time_spent_paused_is_not_counted(rig, monkeypatch):
+    now = 1000.0
+    r = rig()
+    r.play()
+    monkeypatch.setattr(player_module.time, "monotonic", lambda: now)
+    r.player._position_wanted = True  # no fresh readings
+    r.player._position = (10.0, 180.0, now)
+    for paused, seconds, expected in [(False, 2, 12), (True, 60, 12), (False, 3, 15)]:
+        r.mpv.emit({"event": "property-change", "name": "pause", "data": paused})
+        r.sync()
+        r.sync()  # the first may return before the change is published
+        assert r.snap.paused is paused
+        now += seconds
+        assert r.player.position()[0] == expected
+
+
+def test_append_resumes_despite_an_earlier_unrelated_failure(rig):
+    r = rig()
+    r.dl.broken |= {("url", "t0"), ("file", "t0")}
+    r.player.play(TRACKS[:2])
+    wait_for(lambda: r.snap.index == 1 and r.snap.status is Status.PLAYING)
+    assert r.snap.error
+    r.mpv.end_track()
+    wait_for(lambda: r.snap.status is Status.ENDED)
+    r.player.append(TRACKS[2:])
+    wait_for(lambda: r.snap.index == 2 and r.snap.status is Status.PLAYING)

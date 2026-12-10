@@ -37,9 +37,7 @@ def run(player, wake_r):
     return result[0]
 
 
-@pytest.fixture
-def type_keys(pipes, monkeypatch):
-    """Type into the console, one read at a time, then press q."""
+def test_keys(pipes, monkeypatch):
     (wake_r, _), (keys_r, keys_w) = pipes
 
     @contextlib.contextmanager
@@ -47,35 +45,27 @@ def type_keys(pipes, monkeypatch):
         yield keys_r
 
     monkeypatch.setattr(console, "_raw_input", keyboard)
-
-    def go(*chunks, pause=0.0):
-        player = FakePlayer(Snapshot(status=Status.LOADING))
-
-        def typist():
-            for chunk in chunks:
-                os.write(keys_w, chunk.encode())
-                threading.Event().wait(pause or 0.01)
-            os.write(keys_w, b"q")
-
-        threading.Thread(target=typist, daemon=True).start()
-        assert run(player, wake_r) == 0
-        return player.calls
-
-    return go
+    os.write(keys_w, b" n\x1b[D\x1bOCq")
+    player = FakePlayer(Snapshot(status=Status.LOADING))
+    assert run(player, wake_r) == 0
+    assert player.calls == [("toggle_pause",), ("next",), ("seek", -5), ("seek", 5)]
 
 
-def test_keys(type_keys):
-    assert type_keys(" ", "n") == [("toggle_pause",), ("next",)]
+@pytest.mark.parametrize("chunks", [["\x1b[D"], ["\x1b[", "D"], ["\x1b", "[D"], ["\x1b", "[", "D"]])
+def test_arrow_key_split_between_reads(chunks):
+    decoder = console.KeyDecoder()
+    assert [key for chunk in chunks for key in decoder.feed(chunk, now=0.0)] == ["\x1b[D"]
+    assert decoder.timeout(0.0) is None
 
 
-def test_arrow_key_split_between_reads(type_keys):
-    assert type_keys("\x1b[", "D") == [("seek", -5)]
-    assert type_keys("\x1b", "[C") == [("seek", 5)]
-
-
-def test_escape_on_its_own_does_not_swallow_the_next_key(type_keys):
-    assert type_keys("\x1b", "n", pause=0.2) == [("next",)]
-    assert type_keys("\x1b", "[", pause=0.2) == [("seek", -10)]
+def test_escape_on_its_own_does_not_swallow_the_next_key():
+    decoder = console.KeyDecoder()
+    assert decoder.feed("\x1b", now=0.0) == []
+    decoder.expire(now=0.04)  # woken early, by something other than a key
+    assert decoder.timeout(now=0.04) == pytest.approx(0.01), "which must not prolong the wait"
+    decoder.expire(now=0.05)
+    assert decoder.timeout(now=0.05) is None
+    assert decoder.feed("[", now=0.07) == ["["]
 
 
 def test_mpv_dying_before_playback_was_seen_ends_the_program(pipes, monkeypatch):

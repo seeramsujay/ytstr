@@ -227,3 +227,13 @@ def test_saving_different_tracks_of_the_same_name_keeps_both(saver, tmp_path):
     for track_id in ("a", "b", "b", "a"):
         saver(Track(track_id, "Intro"))
     assert {p.name for p in (tmp_path / "out").iterdir()} == {"Intro.opus", "Intro [b].opus"}
+
+
+def test_a_track_being_read_is_not_evicted(cache):
+    with cache.pinned("t0"), cache.pinned("t0"):
+        for i in range(20):
+            add(cache, f"t{i}", age=100 - i)
+        assert cache.get("t0")
+    os.utime(cache.get("t0"), (0, 0))  # the oldest again
+    add(cache, "more")
+    assert cache.get("t0") is None

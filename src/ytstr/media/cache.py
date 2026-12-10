@@ -8,8 +8,10 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
-from collections.abc import Collection
+from collections import Counter
+from collections.abc import Collection, Iterator
 from pathlib import Path
 
 from ytstr.config import CACHE_DIR, CACHE_LIMIT_BYTES
@@ -36,6 +38,8 @@ class AudioCache:
     def __init__(self, root: Path = CACHE_DIR, limit: int = CACHE_LIMIT_BYTES):
         self.limit = limit
         self.keep: frozenset[str] = frozenset()  # tracks in use, which must not be evicted
+        self._pins: Counter[str] = Counter()  # likewise, for as long as something is reading them
+        self._lock = threading.Lock()
         self.dir = root / "audio"
         self.dir.mkdir(parents=True, exist_ok=True)
         for stale in root.glob("staging-*"):  # left behind by a session that was killed
@@ -56,6 +60,17 @@ class AudioCache:
                     return path
         return None
 
+    @contextlib.contextmanager
+    def pinned(self, track_id: str) -> Iterator[None]:
+        """Keep a track from being evicted meanwhile."""
+        with self._lock:
+            self._pins[track_id] += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._pins[track_id] -= 1
+
     def put(self, track_id: str, staged: Path) -> Path:
         """Move a finished download into the cache, making room for it."""
         dest = self.dir / f"{safe_filename(track_id)}{staged.suffix}"
@@ -70,7 +85,9 @@ class AudioCache:
 
     def trim(self, keep: Collection[str] = ()) -> None:
         """Delete the least recently used files over the size limit, sparing ``keep``."""
-        keep_keys = {safe_filename(k) for k in keep}
+        with self._lock:
+            pinned = [k for k, count in self._pins.items() if count > 0]
+        keep_keys = {safe_filename(k) for k in (*keep, *pinned)}
         entries = []
         for path in self.dir.iterdir():
             with contextlib.suppress(OSError):

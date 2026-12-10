@@ -162,6 +162,10 @@ class Downloader:
 
     def save(self, track: Track, directory: Path, cancel: threading.Event | None = None) -> Path:
         """Save a tagged copy of a track into ``directory`` without re-encoding it."""
+        with self.cache.pinned(track.id):
+            return self._save(track, directory, cancel)
+
+    def _save(self, track: Track, directory: Path, cancel: threading.Event | None) -> Path:
         source = self.fetch(track, cancel)
         suffix = ".opus" if source.suffix in (".webm", ".opus") else source.suffix
         directory.mkdir(parents=True, exist_ok=True)
