@@ -124,7 +124,7 @@ ytstr
 
 Resident memory while playing, measured on Linux (Python 3.12, mpv 0.37):
 
-| Process | v2.1.0 | Now |
+| Process | Before | Now |
 | :--- | :---: | :---: |
 | ytstr, interactive | 98 MB | **50 MB** |
 | ytstr, command line | – | **20 MB** |
