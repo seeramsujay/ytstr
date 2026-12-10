@@ -21,6 +21,7 @@ from ytstr.audio.transitions import apply_transition
 from ytstr.config import (
     DEFAULT_CROSSFADE_SEC,
     HIGH_WATERMARK_SEC,
+    LOW_WATERMARK_SEC,  # noqa: F401
     STREAM_CHUNK_SEC,
 )
 from ytstr.core.types import Track, TransitionType
