@@ -1,3 +1,1 @@
-"""
-ytstr core package.
-"""
+"""Data types and saved playlists."""

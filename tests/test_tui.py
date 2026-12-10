@@ -1,383 +1,332 @@
-"""
-Unit tests for ytstr Terminal User Interface (TUI).
-"""
+"""The interactive interface, with a fake screen and player."""
 
 import curses
-from unittest.mock import MagicMock, patch
+import time
 
-from ytstr.core.types import Track
-from ytstr.ui.tui import (
-    TAB_LIKED,
-    TAB_LOGIN,
-    TAB_PLAYLISTS,
-    TAB_QUEUE,
-    TAB_RECOMMENDED,
-    TAB_SEARCH,
-    TUIApp,
+import pytest
+
+from ytstr.core.types import PlaybackMode, Playlist, Section, Track
+from ytstr.playback.player import Snapshot, Status
+from ytstr.ui import tui as tui_module
+from ytstr.ui.tui import TUI, Header, Tab, View
+from ytstr.ytm.client import YouTubeMusicError
+
+SONGS = [Track(id=f"t{i}", title=f"Song {i}", duration_sec=200) for i in range(12)]
+
+
+class FakeScreen:
+    def __init__(self, rows=30, cols=100):
+        self.rows, self.cols = rows, cols
+        self.lines = {}
+
+    def getmaxyx(self):
+        return self.rows, self.cols
+
+    def erase(self):
+        self.lines = {}
+
+    def refresh(self): ...
+
+    def addstr(self, y, x, text, attr=0):
+        assert 0 <= y < self.rows
+        assert "\n" not in text
+        old = self.lines.get(y, "").ljust(x)
+        self.lines[y] = old[:x] + text + old[x + len(text) :]
+
+    @property
+    def text(self):
+        return "\n".join(self.lines.get(y, "") for y in range(self.rows))
+
+
+class FakePlayer:
+    def __init__(self):
+        self.snapshot = Snapshot()
+        self.calls = []
+
+    def position(self):
+        return 65.0, 200.0
+
+    def __getattr__(self, name):
+        return lambda *a: self.calls.append((name, *a))
+
+
+class FakeClient:
+    def __init__(self):
+        self.fail = None
+
+    def _reply(self, value):
+        if self.fail:
+            raise YouTubeMusicError(self.fail)
+        return value
+
+    def home(self):
+        return self._reply(
+            [Section("Quick picks", [SONGS[0], Playlist("PL1", "Mix", "9")]), Section("More", SONGS[1:3])]
+        )
+
+    def playlists(self):
+        return self._reply([Playlist("PL1", "Road trip", "3")])
+
+    def liked(self):
+        return self._reply(SONGS[:2])
+
+    def playlist_tracks(self, playlist_id):
+        return self._reply(SONGS[3:6])
+
+    def search(self, query):
+        return self._reply(SONGS[6:8])
+
+    def radio(self, seed):
+        return self._reply(SONGS[8:])
+
+    def reset(self): ...
+
+
+class FakeAuth:
+    logged_in = True
+
+    def is_authenticated(self):
+        return self.logged_in
+
+    def logout(self):
+        self.logged_in = False
+
+
+@pytest.fixture
+def ui(monkeypatch):
+    monkeypatch.setattr(curses, "color_pair", lambda n: 0)
+    app = TUI(FakeScreen(), FakePlayer(), None, FakeAuth(), FakeClient())
+    yield app
+    app.close()
+
+
+def settle(app, check=lambda: True):
+    """Wait for background work to be delivered."""
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        app._drain()
+        if check() and not app.view.loading:
+            return
+        time.sleep(0.005)
+    pytest.fail("background work did not finish")
+
+
+def press(app, *keys):
+    for key in keys:
+        app.handle_key(key)
+
+
+def playing(index=0, tracks=SONGS, **kw):
+    return Snapshot(tuple(tracks), index, Status.PLAYING, **kw)
+
+
+def test_home_loads_and_starts_on_the_first_track(ui):
+    ui.switch_tab(Tab.HOME)
+    assert "Loading" in (ui._draw() or ui.screen.text)
+    settle(ui)
+    assert ui.view.current == SONGS[0]
+    ui._draw()
+    assert "Quick picks" in ui.screen.text
+    assert "Mix (9 tracks)" in ui.screen.text
+
+
+def test_failures_are_shown_rather_than_looking_empty(ui):
+    ui.client.fail = "no network"
+    ui.switch_tab(Tab.HOME)
+    settle(ui)
+    ui._draw()
+    assert "no network" in ui.screen.text
+
+
+def test_cursor_skips_headers(ui):
+    view = View(items=[Header("a"), 1, Header("b"), 2], selected=1)
+    view.move(1)
+    assert view.selected == 3
+    view.move(-1)
+    assert view.selected == 1
+    view.move(-1)
+    assert view.selected == 1
+
+
+def test_enter_plays_a_track_and_its_radio_follows(ui):
+    ui.switch_tab(Tab.HOME)
+    settle(ui)
+    press(ui, "\n")
+    assert ui.player.calls == [("play", [SONGS[0]], 0)]
+    ui.on_player(playing(tracks=SONGS[:1]))
+    settle(ui, lambda: len(ui.player.calls) == 2)
+    assert ui.player.calls[1] == ("append", SONGS[8:])
+
+
+def test_late_radio_for_something_else_is_ignored(ui):
+    ui._play([SONGS[0]])
+    ui.on_player(playing(tracks=SONGS[:1]))
+    ui.stop()
+    time.sleep(0.1)
+    ui._drain()
+    assert not [c for c in ui.player.calls if c[0] == "append"]
+
+
+def test_radio_is_not_refetched_for_the_same_track(ui):
+    fetched = []
+    ui.client.radio = lambda seed: fetched.append(seed) or []
+    for _ in range(5):
+        ui.on_player(playing(tracks=SONGS[:1]))
+    time.sleep(0.1)
+    assert fetched == ["t0"]
+
+
+def test_playlist_opens_and_backs_out(ui):
+    press(ui, "2")
+    settle(ui)
+    press(ui, "\n")
+    settle(ui)
+    assert ui.view.title == "Road trip"
+    assert ui.view.items == SONGS[3:6]
+    press(ui, curses.KEY_BACKSPACE)
+    assert ui.view.current == Playlist("PL1", "Road trip", "3")
+
+
+def test_backing_out_while_loading_discards_the_result(ui):
+    press(ui, "2")
+    settle(ui)
+    press(ui, "\n", "\x1b")
+    time.sleep(0.1)
+    ui._drain()
+    assert ui.view.items == [Playlist("PL1", "Road trip", "3")]
+
+
+def test_shift_p_plays_a_whole_playlist(ui):
+    press(ui, "2")
+    settle(ui)
+    press(ui, "P")
+    settle(ui, lambda: ui.player.calls)
+    assert ui.player.calls == [("play", SONGS[3:6], 0)]
+
+
+def test_search(ui):
+    press(ui, "/", *"dafq", curses.KEY_BACKSPACE, *"t é")
+    ui._draw()
+    assert "Search: daft é" in ui.screen.text
+    press(ui, "\n")
+    assert ui.tab is Tab.SEARCH
+    settle(ui)
+    assert ui.view.items == SONGS[6:8]
+    ui._draw()
+    assert "2 results" in ui.screen.text
+
+
+def test_typing_a_search_does_not_trigger_shortcuts(ui):
+    press(ui, "/", "q", "n", "x", "\x1b")
+    assert ui.running
+    assert ui.player.calls == []
+    assert ui.prompt is None
+
+
+def test_newer_search_wins(ui):
+    ui.client.search = lambda q: time.sleep(0.15 if q == "slow" else 0) or [Track(id=q)]
+    ui.search("slow")
+    ui.search("fast")
+    time.sleep(0.3)
+    ui._drain()
+    assert ui.view.items == [Track(id="fast")]
+
+
+def test_queue_tab(ui):
+    ui.on_player(playing(index=2))
+    press(ui, "u")
+    assert ui.view.selected == 2
+    press(ui, "j", "j", "\n")
+    assert ui.player.calls[-1] == ("jump", 4)
+    press(ui, "d")
+    assert ui.player.calls[-1] == ("remove", 4, "t4")
+
+
+def test_d_elsewhere_removes_the_upcoming_track(ui):
+    ui.on_player(playing(index=2))
+    press(ui, "d")
+    assert ui.player.calls[-1] == ("remove", 3, "t3")
+    ui.on_player(playing(index=len(SONGS) - 1))
+    press(ui, "d")
+    assert "No upcoming" in ui.status
+
+
+@pytest.mark.parametrize(
+    ("key", "call"),
+    [
+        (" ", ("toggle_pause",)),
+        ("n", ("next",)),
+        ("p", ("prev",)),
+        (curses.KEY_RIGHT, ("seek", 5)),
+        ("[", ("seek", -30)),
+        ("9", ("adjust_volume", -5)),
+        ("m", ("set_mode", PlaybackMode.LIGHT_MIX)),
+        ("x", ("stop",)),
+    ],
 )
+def test_playback_keys(ui, key, call):
+    press(ui, key)
+    assert ui.player.calls == [call]
 
 
-def make_mock_stdscr():
-    stdscr = MagicMock()
-    stdscr.getmaxyx.return_value = (30, 100)
-    stdscr.getch.return_value = -1
-    return stdscr
+def test_every_tab_is_reachable(ui):
+    for tab in Tab:
+        press(ui, str(tab + 1))
+        assert ui.tab is tab
+    press(ui, "\t")
+    assert ui.tab is Tab.HOME
+    press(ui, curses.KEY_BTAB)
+    assert ui.tab is Tab.ACCOUNT
 
 
-def test_tui_initialization():
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.start_color"),
-        patch("curses.init_pair") as mock_init_pair,
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-
-        assert app.current_tab == TAB_RECOMMENDED
-        assert app.mode_idx == 0
-        assert app.selected_idx == 0
-        assert app.now_playing is None
-        assert stdscr.keypad.called
-        assert mock_init_pair.call_count >= 6
+def test_logout_discards_personal_data(ui):
+    press(ui, "3")
+    settle(ui)
+    press(ui, "6")
+    ui.view.selected = len(ui.view.items) - 1
+    press(ui, "\n")
+    assert not ui.auth.logged_in
+    assert ui.views[Tab.LIKED][0].items == []
 
 
-def test_tui_navigation_and_modes():
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.start_color"),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-        patch.object(TUIApp, "fetch_playlists_async"),
-        patch.object(TUIApp, "fetch_liked_async"),
-    ):
-        app = TUIApp(stdscr)
+def test_save_reports_success_and_failure(ui, tmp_path):
+    class Saver:
+        def save(self, track, directory):
+            if track.id == "t1":
+                raise OSError("disk full")
+            return tmp_path / "x.opus"
 
-        # Tab key switching (9 / ord('\t'))
-        assert app.current_tab == TAB_RECOMMENDED  # 0
-        app._handle_input(9)  # Tab -> Playlists (1)
-        assert app.current_tab == TAB_PLAYLISTS
-        app._handle_input(ord("\t"))  # Tab -> Liked (2)
-        assert app.current_tab == TAB_LIKED
-
-        # Shift+Tab key switching (KEY_BTAB / 353)
-        app._handle_input(curses.KEY_BTAB if hasattr(curses, "KEY_BTAB") else 353)
-        assert app.current_tab == TAB_PLAYLISTS
-        app._handle_input(353)
-        assert app.current_tab == TAB_RECOMMENDED
-        app._handle_input(353)  # Wraps around backwards to Account (5)
-        assert app.current_tab == TAB_LOGIN
-
-        # Tab wrapping around forward to Recommended (0)
-        app._handle_input(9)
-        assert app.current_tab == TAB_RECOMMENDED
-
-        # Direct queue shortcut 'u' / 'U'
-        app._handle_input(ord("u"))
-        assert app.current_tab == TAB_QUEUE
-
-        # Number key Tab switching
-        app._handle_input(ord("2"))
-        assert app.current_tab == TAB_PLAYLISTS
-
-        app._handle_input(ord("3"))
-        assert app.current_tab == TAB_LIKED
-
-        app._handle_input(ord("4"))
-        assert app.current_tab == TAB_QUEUE
-
-        app._handle_input(ord("6"))
-        assert app.current_tab == TAB_LOGIN
-        assert len(app.items) >= 3
-
-        # Shift-Tab escape sequence (\x1b [ Z)
-        stdscr.getch.side_effect = [ord("["), ord("Z")]
-        app._handle_input(27)
-        assert app.current_tab == TAB_SEARCH
-        stdscr.getch.side_effect = None
-        stdscr.getch.return_value = -1
-
-        # Cycle playback mode
-        prev_mode = app.mode_idx
-        app._handle_input(ord("m"))
-        assert app.mode_idx == (prev_mode + 1) % 4
-
-        # Moving selection in list
-        app.items = [
-            Track(id="1", title="Song 1", artist="Artist 1", duration_sec=180, url="http://1"),
-            Track(id="2", title="Song 2", artist="Artist 2", duration_sec=200, url="http://2"),
-        ]
-        app.selected_idx = 0
-        app._handle_input(ord("j"))  # Down
-        assert app.selected_idx == 1
-        app._handle_input(ord("k"))  # Up
-        assert app.selected_idx == 0
+    ui.downloader = Saver()
+    ui.view.items = SONGS[:2]
+    press(ui, "s")
+    settle(ui, lambda: ui.status.startswith("Saved"))
+    ui.view.selected = 1
+    press(ui, "s")
+    settle(ui, lambda: ui.status == "Not saved: disk full")
 
 
-def test_tui_draw_no_crash():
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-        app.items = [
-            Track(id="test1", title="Bohemian Rhapsody", artist="Queen", duration_sec=354, url="http://test"),
-            {"type": "playlist", "id": "pl1", "title": "Rock Classics", "count": 25},
-        ]
-        app._draw()
-        assert stdscr.erase.called
-        assert stdscr.refresh.called
+def test_player_bar(ui):
+    ui.on_player(playing(index=1, transition="bass_swap"))
+    ui._draw()
+    assert "▶ Song 1" in ui.screen.text
+    assert "1:05/3:20" in ui.screen.text
+    assert "Next: Song 2   [bass swap]" in ui.screen.text
 
 
-def test_tui_remove_from_queue():
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-        t1 = Track(id="1", title="Track 1")
-        t2 = Track(id="2", title="Track 2")
-        t3 = Track(id="3", title="Track 3")
-        app.queue_tracks = [t1, t2, t3]
-        app.current_queue_idx = 0
-        app.current_tab = TAB_QUEUE
-        app.items = list(app.queue_tracks)
-        app.selected_idx = 1  # Selected Track 2 (upcoming)
-
-        # Press 'd' to remove Track 2
-        app._handle_input(ord("d"))
-        assert len(app.queue_tracks) == 2
-        assert app.queue_tracks[1].id == "3"
+@pytest.mark.parametrize("size", [(1, 1), (9, 39), (10, 40), (12, 41), (60, 250)])
+@pytest.mark.parametrize("title", ["宇多田ヒカル" * 20, "👩‍👩‍👧 family\x00\x1b[2J\nnewline", "é" * 300, ""])
+def test_drawing_survives_any_title_and_size(ui, size, title):
+    ui.screen = FakeScreen(*size)
+    track = Track(id="x", title=title, artist=title, duration_sec=10)
+    ui.on_player(playing(tracks=[track] * 3))
+    for tab in (Tab.QUEUE, Tab.ACCOUNT):
+        ui.switch_tab(tab)
+        ui._draw()
+    ui.help = True
+    ui._draw()
 
 
-def test_tui_auto_dj_handoff():
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-        app.ipc = MagicMock()
-
-        t1 = Track(id="1", title="Track 1", duration_sec=180.0)
-        t2 = Track(id="2", title="Track 2", duration_sec=200.0)
-        app.now_playing = t1.display_title()
-        app.queue_tracks = [t1, t2]
-        app.current_queue_idx = 0
-        app.duration = 180.0
-        app.time_pos = 100.0
-        app.mode_idx = 0  # Direct Low-RAM
-
-        # Cycle mode to 1 (Light Mix) -> should trigger pending_dj_handoff
-        app._handle_input(ord("m"))
-        assert app.mode_idx == 1
-        assert app.pending_dj_handoff is True
-        assert "DJ engine warming up" in app.status_msg
-
-        # Mock playback nearing end (remaining <= 4.0s)
-        app.time_pos = 177.0
-        with patch.object(app, "play_track_and_start_radio") as mock_play:
-            with patch("os.path.exists", return_value=True):
-                app._update_playback_status()
-                assert app.pending_dj_handoff is False
-                assert mock_play.called
-
-
-def test_tui_radio_queue_jump_retains_history():
-    """Verify jumping forward in queue keeps earlier tracks for rewind and avoids queue wiping."""
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-        app.ipc = MagicMock()
-
-        tracks = [Track(id=f"track_{i}", title=f"Track {i}", artist="Artist", duration_sec=180.0) for i in range(5)]
-        app.queue_tracks = list(tracks)
-        app.current_queue_idx = 0
-        app.current_tab = TAB_QUEUE
-        app.items = list(tracks)
-
-        # User selects track 3 in radio queue and presses Enter
-        app.selected_idx = 3
-        with patch.object(app, "_play_direct_track_at_index") as mock_play:
-            app._handle_input(10)  # Enter key
-            assert mock_play.called
-            mock_play.assert_called_once_with(3)
-
-        assert app.current_queue_idx == 3
-        assert app.now_playing == tracks[3].display_title()
-        # Entire queue history must be preserved (0, 1, 2, 3, 4)
-        assert len(app.queue_tracks) == 5
-        assert app.queue_tracks[0].id == "track_0"
-        assert app.queue_tracks[4].id == "track_4"
-
-
-def test_tui_rewind_and_prev():
-    """Verify rewind in radio queue: restarts if > 3s, steps back to previous track if <= 3s."""
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-        mock_ipc = MagicMock()
-        app.ipc = mock_ipc
-
-        tracks = [
-            Track(id="t0", title="First Song", duration_sec=200.0),
-            Track(id="t1", title="Second Song", duration_sec=200.0),
-            Track(id="t2", title="Third Song", duration_sec=200.0),
-        ]
-        app.queue_tracks = list(tracks)
-        app.current_queue_idx = 1
-        app.now_playing = tracks[1].display_title()
-
-        # Case 1: time_pos > 3.0s -> should seek to beginning of current track
-        app.time_pos = 15.0
-        app._skip_prev()
-        mock_ipc.seek.assert_called_with(0.0, "absolute")
-        assert app.current_queue_idx == 1  # Stays on track 1
-
-        # Case 2: time_pos <= 3.0s -> should step back to previous track in queue
-        app.time_pos = 1.5
-        with patch.object(app, "_play_direct_track_at_index") as mock_play:
-            app._skip_prev()
-            assert app.current_queue_idx == 0
-            assert app.now_playing == tracks[0].display_title()
-            mock_play.assert_called_once_with(0)
-
-
-def test_tui_playback_modes_and_live_switching():
-    """Verify cycling modes, direct stream zero-cache routing, and active_ipc behavior."""
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-        mock_ipc = MagicMock()
-        app.ipc = mock_ipc
-
-        t0 = Track(id="track0", title="Track 0", duration_sec=180.0)
-        t1 = Track(id="track1", title="Track 1", duration_sec=200.0)
-        app.queue_tracks = [t0, t1]
-        app.current_queue_idx = 0
-        app.now_playing = t0.display_title()
-        app.duration = 180.0
-        app.time_pos = 20.0
-
-        # Mode 0 (Direct Low-RAM) -> seek & volume use direct IPC
-        app._seek(5.0)
-        mock_ipc.seek.assert_called_with(5.0, "relative")
-        app._adjust_volume(5.0)
-        mock_ipc.adjust_volume.assert_called_with(5.0)
-
-        # Mode switch to Mode 1 (Light Mix) -> sets pending handoff
-        app._handle_mode_switch()
-        assert app.mode_idx == 1
-        assert app.pending_dj_handoff is True
-
-        # Mode switch to Mode 2 (Direct Stream) -> pending handoff cleared
-        app._handle_mode_switch()
-        assert app.mode_idx == 2
-        assert app.pending_dj_handoff is False
-
-        # In Mode 2 (Direct Stream), play track must fetch direct URL with no disk caching
-        with patch.object(app.downloader, "get_direct_stream_url", return_value="https://googlevideo.com/stream"):
-            app._play_direct_track_at_index(1)
-            mock_ipc.load_file.assert_called_with("https://googlevideo.com/stream", mode="replace")
-
-        # Mode switch to Mode 3 (Auto-DJ Spectral)
-        app._handle_mode_switch()
-        assert app.mode_idx == 3
-        assert app.pending_dj_handoff is True
-
-        # Mode switch back to Mode 0 (Direct Low-RAM)
-        app._handle_mode_switch()
-        assert app.mode_idx == 0
-        assert app.pending_dj_handoff is False
-
-
-def test_tui_rebuild_items_from_sections():
-    """Verify sections with 'items' or 'contents' parse properly and don't throw KeyError."""
-    stdscr = make_mock_stdscr()
-    with (
-        patch("curses.curs_set"),
-        patch("curses.use_default_colors"),
-        patch("curses.has_colors", return_value=True),
-        patch("curses.init_pair"),
-        patch("curses.color_pair", return_value=0),
-        patch.object(TUIApp, "_ensure_mpv"),
-        patch.object(TUIApp, "fetch_recommended_async"),
-    ):
-        app = TUIApp(stdscr)
-
-        t1 = Track(id="track1", title="Track 1", duration_sec=180.0)
-        t2 = Track(id="track2", title="Track 2", duration_sec=210.0)
-
-        # Mix of "items" (YTMusicClient style) and "contents" (raw YTM style)
-        sections = [
-            {"title": "Listen Again", "items": [t1]},
-            {"title": "Mixed For You", "contents": [t2]},
-            {"title": "Empty Section", "items": []},
-            "invalid_section",
-        ]
-
-        app._rebuild_items_from_sections(sections)
-
-        # Verify headers and tracks
-        assert len(app.items) == 4
-        assert app.items[0] == {"type": "section_header", "title": "Listen Again"}
-        assert app.items[1] == t1
-        assert app.items[2] == {"type": "section_header", "title": "Mixed For You"}
-        assert app.items[3] == t2
-        assert app.selected_idx == 1  # Should default to first playable track!
-
-        # Activating section header should step into first track
-        app.selected_idx = 0
-        with patch.object(app, "play_track_and_start_radio") as mock_play:
-            app._activate_selected()
-            mock_play.assert_called_once_with(t1)
+def test_needs_a_terminal(monkeypatch, capsys):
+    monkeypatch.setattr(tui_module.sys.stdin, "isatty", lambda: False)
+    assert tui_module.run() == 1
+    assert "needs a terminal" in capsys.readouterr().err

@@ -1,20 +1,16 @@
-"""
-Authentication management for YouTube Music (Automatic Browser Extraction, Browser Open, and Manual Headers).
-"""
+"""YouTube Music login, using the session of an installed browser."""
 
+from __future__ import annotations
+
+import contextlib
 import json
 import os
 import platform
 import subprocess
 import webbrowser
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
-import ytmusicapi
-from yt_dlp.cookies import YDLLogger, _extract_firefox_cookies, extract_cookies_from_browser
-from ytmusicapi.auth.browser import initialize_headers
-
-from ytstr.config import YTM_AUTH_FILE, ensure_config_dir
+from ytstr.config import YTM_AUTH_FILE
 
 # Essential session & auth cookies for YouTube Music (prevents HTTP 413 Entity Too Large)
 AUTH_COOKIE_KEYS = {
@@ -40,7 +36,7 @@ AUTH_COOKIE_KEYS = {
 # Custom profile roots for Firefox forks like Zen Browser, Floorp, LibreWolf, Waterfox
 # (Linux, Flatpak, and macOS profile locations — macOS stores profiles under
 # ~/Library/Application Support/<browser>)
-FIREFOX_FORKS: Dict[str, List[str]] = {
+FIREFOX_FORKS: dict[str, list[str]] = {
     "zen": [
         os.path.expanduser("~/.zen"),
         os.path.expanduser("~/.var/app/app.zen_browser.zen/.zen"),
@@ -81,7 +77,7 @@ CANDIDATE_BROWSERS = [
 ]
 
 # Native macOS application bundle names for browsers
-MACOS_BROWSER_APPS: Dict[str, List[str]] = {
+MACOS_BROWSER_APPS: dict[str, list[str]] = {
     "zen": ["Zen", "Zen Browser"],
     "safari": ["Safari"],
     "chrome": ["Google Chrome"],
@@ -102,24 +98,31 @@ class AuthManager:
 
     def __init__(self, auth_path: Path = YTM_AUTH_FILE):
         self.auth_path = auth_path
-        ensure_config_dir()
+        self._checked: tuple[int, bool] | None = None  # (file mtime, result)
 
     def is_authenticated(self) -> bool:
-        """Check if a valid auth file exists and contains session cookies."""
-        if not self.auth_path.exists():
-            return False
+        """Whether there is a saved login. Only reads the file when it has changed."""
         try:
-            with open(self.auth_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                cookie_str = data.get("cookie", "")
-                return bool(
-                    ("SAPISID" in cookie_str or "__Secure-3PAPISID" in cookie_str or "SID" in cookie_str)
-                    or data.get("access_token")
-                )
-        except Exception:
+            mtime = self.auth_path.stat().st_mtime_ns
+            if self._checked is None or self._checked[0] != mtime:
+                data = json.loads(self.auth_path.read_text(encoding="utf-8"))
+                valid = "SID" in data.get("cookie", "") or bool(data.get("access_token"))
+                self._checked = (mtime, valid)
+            return self._checked[1]
+        except (OSError, ValueError, AttributeError):
             return False
 
-    def get_auth_filepath(self) -> Optional[str]:
+    def _write(self, data: dict) -> None:
+        """Save credentials, readable only by the user."""
+        self.auth_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.auth_path.with_suffix(".tmp")
+        tmp.unlink(missing_ok=True)
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4)
+        os.replace(tmp, self.auth_path)
+        self._checked = None
+
+    def get_auth_filepath(self) -> str | None:
         """Return path string to auth file if authenticated, otherwise None."""
         if self.is_authenticated():
             return str(self.auth_path)
@@ -189,7 +192,7 @@ class AuthManager:
         except Exception:
             return False
 
-    def import_cookies_from_browser(self, browser_name: str = "auto") -> Tuple[bool, str]:
+    def import_cookies_from_browser(self, browser_name: str = "auto") -> tuple[bool, str]:
         """
         Automatically extract YouTube session cookies directly from installed browser
         (including Zen Browser, Firefox, Chrome, Brave, etc.) without requiring manual
@@ -199,8 +202,12 @@ class AuthManager:
             browser_name: 'auto', 'zen', 'firefox', 'chrome', 'brave', 'edge', 'chromium', etc.
 
         Returns:
-            Tuple[bool, str]: (Success, Message)
+            tuple[bool, str]: (Success, Message)
         """
+        # Loaded here because together they cost ~40 MB, and logging in is rare.
+        from yt_dlp.cookies import YDLLogger, _extract_firefox_cookies, extract_cookies_from_browser
+        from ytmusicapi.auth.browser import initialize_headers
+
         b_name = browser_name.lower().strip()
         targets = CANDIDATE_BROWSERS if b_name == "auto" else [b_name]
 
@@ -226,19 +233,17 @@ class AuthManager:
                 if not cookie_jar:
                     continue
 
-                yt_cookies: Dict[str, str] = {}
+                yt_cookies: dict[str, str] = {}
                 # Two passes: first collect google.com, then overwrite with youtube.com
                 # so specific YouTube session tokens (SID, SSID, HSID, SAPISID, etc.) always take precedence!
                 for cookie in cookie_jar:
                     domain = getattr(cookie, "domain", "")
-                    if "google.com" in domain and "youtube.com" not in domain:
-                        if cookie.name in AUTH_COOKIE_KEYS:
-                            yt_cookies[cookie.name] = cookie.value
+                    if "google.com" in domain and cookie.name in AUTH_COOKIE_KEYS:
+                        yt_cookies[cookie.name] = cookie.value
                 for cookie in cookie_jar:
                     domain = getattr(cookie, "domain", "")
-                    if "youtube.com" in domain:
-                        if cookie.name in AUTH_COOKIE_KEYS:
-                            yt_cookies[cookie.name] = cookie.value
+                    if "youtube.com" in domain and cookie.name in AUTH_COOKIE_KEYS:
+                        yt_cookies[cookie.name] = cookie.value
 
                 # Verify critical authentication cookies exist
                 has_auth = any(k in yt_cookies for k in ["__Secure-3PAPISID", "SAPISID", "__Secure-1PAPISID", "SID"])
@@ -257,8 +262,7 @@ class AuthManager:
                     "authorization": "SAPISIDHASH dummy",
                 }
 
-                with open(self.auth_path, "w", encoding="utf-8") as f:
-                    json.dump(auth_data, f, indent=4)
+                self._write(auth_data)
 
                 return True, f"Successfully logged in from {b.capitalize()}!"
 
@@ -283,40 +287,7 @@ class AuthManager:
             )
         return False, last_err or f"Could not extract cookies from {browser_name.capitalize()}."
 
-    def login_from_zen(self) -> bool:
-        """Compatibility wrapper: import session cookies from Zen Browser."""
-        ok, _ = self.import_cookies_from_browser("zen")
-        return ok
-
-    def login_from_browser(self, browser_name: str = "auto") -> bool:
-        """Compatibility wrapper: import session cookies from specified browser."""
-        ok, _ = self.import_cookies_from_browser(browser_name)
-        return ok
-
-    def setup_from_browser(self, browser_name: str = "auto") -> bool:
-        """
-        Convenience method returning boolean status indicating whether browser
-        cookie extraction and auth file initialization succeeded.
-        """
-        ok, _ = self.import_cookies_from_browser(browser_name)
-        return ok
-
-    def save_headers(self, raw_headers: str) -> bool:
-        """
-        Parse raw request headers copied from browser developer tools
-        and save as ytmusicapi auth json.
-        """
-        try:
-            ytmusicapi.setup(filepath=str(self.auth_path), headers_raw=raw_headers)
-            return self.is_authenticated()
-        except Exception:
-            return False
-
-    def logout(self) -> bool:
-        """Remove saved authentication credentials."""
-        try:
-            if self.auth_path.exists():
-                self.auth_path.unlink()
-            return True
-        except Exception:
-            return False
+    def logout(self) -> None:
+        """Forget the saved login."""
+        with contextlib.suppress(FileNotFoundError):
+            self.auth_path.unlink()

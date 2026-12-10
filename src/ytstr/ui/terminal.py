@@ -1,54 +1,48 @@
-"""
-Terminal UI formatting, badges, and playing banners.
-"""
+"""Formatted terminal output."""
+
+from __future__ import annotations
 
 import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from ytstr.config import BOLD, CYAN, DIM, GREEN, MAGENTA, NC, RED, YELLOW
-from ytstr.core.types import PlaybackMode, Track
+from ytstr.config import BOLD, CYAN, DIM, GREEN, MAGENTA, NC, RED, VERSION, YELLOW
+from ytstr.core.types import PlaybackMode
 
-
-def info(msg: str):
-    print(f"{CYAN}{msg}{NC}")
-
-
-def success(msg: str):
-    print(f"{GREEN}{msg}{NC}")
+if TYPE_CHECKING:
+    from ytstr.playback.player import Snapshot
 
 
-def warn(msg: str):
-    print(f"{YELLOW}{msg}{NC}")
+def info(msg: str) -> None:
+    print(f"{CYAN}{msg}{NC}", flush=True)
 
 
-def error(msg: str):
-    print(f"{RED}Error: {msg}{NC}", file=sys.stderr)
+def success(msg: str) -> None:
+    print(f"{GREEN}{msg}{NC}", flush=True)
 
 
-def print_banner(version: str, mode: PlaybackMode, save_dir: str = ""):
-    """Print launch banner with current mode and keyboard controls."""
-    mode_str = ""
-    if mode == PlaybackMode.NO_MIX:
-        mode_str = f"{RED}OFF (--no-mix, ultra-low RAM direct playback){NC}"
-    elif mode == PlaybackMode.STREAM:
-        mode_str = f"{CYAN}Direct Stream (--stream, zero disk writes){NC}"
-    elif mode == PlaybackMode.LIGHT_MIX:
-        mode_str = f"{YELLOW}Light Mix (equal-power crossfade, low CPU){NC}"
-    else:
-        mode_str = f"{GREEN}Auto-DJ (DecisionEngine + 8 spectral transitions){NC}"
+def warn(msg: str) -> None:
+    print(f"{YELLOW}{msg}{NC}", flush=True)
 
-    print(f"\n{BOLD}ytstr v{version}{NC} — YouTube Audio Streamer")
-    print(f"{CYAN}Mix Mode:{NC} {mode_str}")
+
+def error(msg: str) -> None:
+    print(f"{RED}Error: {msg}{NC}", file=sys.stderr, flush=True)
+
+
+def print_banner(mode: PlaybackMode, save_dir: Path | None) -> None:
+    print(f"\n{BOLD}ytstr v{VERSION}{NC}")
+    print(f"{CYAN}Mode:{NC} {mode.label}")
     if save_dir:
-        print(f"{MAGENTA}Save Destination:{NC} {save_dir}")
-    print(f"{YELLOW}Controls: Space=pause, ←/→=seek (5s), 9/0=volume, >/n=next, </p=prev, q=quit{NC}\n")
+        print(f"{MAGENTA}Saving to:{NC} {save_dir}")
+    print(f"{YELLOW}Space=pause  ←/→=seek  9/0=volume  >/n=next  </p=prev  q=quit{NC}", flush=True)
 
 
-def print_track_card(index: int, total: int, track: Track, next_track: Track = None, transition: str = ""):
-    """Print standard playing track banner."""
-    print(f"\n{CYAN}━━━━━━━━━━━━━━━━━━━━ PLAYING ━━━━━━━━━━━━━━━━━━━━{NC}")
-    print(f"{GREEN}[{index + 1}/{total}]{NC} {YELLOW}{track.display_title()}{NC}")
-    if transition:
-        print(f"{DIM}  ⚡ Transition: {transition}{NC}")
-    if next_track:
-        print(f"{DIM}  ↳ Next: {next_track.display_title()}{NC}")
-    print(f"{CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{NC}")
+def print_track_card(snap: Snapshot) -> None:
+    track, upcoming = snap.current, snap.upcoming
+    assert track
+    print(f"\n{GREEN}[{snap.index + 1}/{len(snap.tracks)}]{NC} {YELLOW}{track.display_title()}{NC}")
+    if snap.transition:
+        print(f"{DIM}  ⚡ {snap.transition.replace('_', ' ')}{NC}")
+    if upcoming:
+        print(f"{DIM}  ↳ next: {upcoming.display_title()}{NC}")
+    sys.stdout.flush()

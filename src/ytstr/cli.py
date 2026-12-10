@@ -1,173 +1,149 @@
-"""
-Command-line interface and argument router for ytstr.
-"""
+"""Command-line interface."""
+
+from __future__ import annotations
 
 import argparse
-import os
 import sys
-from typing import Optional
+from pathlib import Path
 
 from ytstr.config import GREEN, NC, VERSION
-from ytstr.core.player import YtstrCoordinator
 from ytstr.core.playlist import add_playlist, parse_playlists, remove_playlist
 from ytstr.core.types import PlaybackMode
 from ytstr.ui.terminal import error, info, success, warn
-from ytstr.ytm.auth import AuthManager
+
+# Heavier modules are imported where they are used, so that each command only
+# loads what it needs.
 
 
-def main(argv: Optional[list] = None) -> int:
-    """CLI entry point for ytstr."""
-    if argv is None:
-        argv = sys.argv[1:]
-
-    parser = argparse.ArgumentParser(
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
         prog="ytstr",
-        description=f"ytstr v{VERSION} — YouTube & YT Music Streamer with Auto-DJ, Low-RAM Streaming & Interactive TUI",
-        add_help=False,
+        description=f"ytstr v{VERSION} - YouTube & YouTube Music audio player with Auto-DJ and an interactive TUI",
     )
-
-    # Actions
-    parser.add_argument("--list", action="store_true", help="List all saved playlists")
-    parser.add_argument("--add", nargs=2, metavar=("NAME", "URL"), help="Save a playlist with a friendly name")
-    parser.add_argument("--remove", type=int, metavar="NUM", help="Remove a saved playlist by index")
-    parser.add_argument("--tui", action="store_true", help="Launch interactive terminal user interface")
-    parser.add_argument("--gui", action="store_true", help="Alias for --tui (interactive terminal interface)")
-    parser.add_argument(
+    p.add_argument("target", nargs="?", help="YouTube URL, search query, or saved playlist number")
+    p.add_argument("-v", "--version", action="version", version=f"ytstr v{VERSION}")
+    p.add_argument("--tui", "--gui", action="store_true", help="open the interactive interface (the default)")
+    p.add_argument(
         "--login",
         nargs="?",
         const="auto",
         metavar="BROWSER",
-        help="Log in to YouTube Music via browser (auto, zen, chrome, firefox, brave, edge, etc.)",
+        help="log in to YouTube Music using a browser's session (zen, firefox, chrome, brave, edge, ...)",
     )
-    parser.add_argument("--logout", action="store_true", help="Log out of YouTube Music and clear credentials")
+    p.add_argument("--logout", action="store_true", help="forget the YouTube Music login")
 
-    # Playback Modes
-    parser.add_argument("--no-shuffle", action="store_true", help="Play tracks in original sequential order")
-    parser.add_argument("--no-mix", action="store_true", help="Ultra-low RAM direct playback without mixing")
-    parser.add_argument("--light-mix", action="store_true", help="Fast equal-power crossfade (low CPU)")
-    parser.add_argument("--stream", action="store_true", help="Direct network streaming without downloading files")
-    parser.add_argument(
-        "--save",
-        nargs="?",
-        const=os.path.expanduser("~/Music/ytstr"),
-        metavar="DIR",
-        help="Save audio files file-by-file to destination directory",
+    saved = p.add_argument_group("saved playlists")
+    saved.add_argument("--list", action="store_true", help="list saved playlists")
+    saved.add_argument("--add", nargs=2, metavar=("NAME", "URL"), help="save a playlist")
+    saved.add_argument("--remove", type=int, metavar="NUM", help="remove a saved playlist")
+
+    play = p.add_argument_group("playback")
+    play.add_argument("--no-mix", action="store_true", help="plain playback, without blending tracks")
+    play.add_argument("--light-mix", action="store_true", help="simple crossfade between tracks")
+    play.add_argument("--stream", action="store_true", help="plain playback that never writes to disk")
+    play.add_argument("--no-shuffle", action="store_true", help="play in the original order")
+    play.add_argument(
+        "--save", nargs="?", const="~/Music/ytstr", metavar="DIR", help="also save tracks to DIR (default: %(const)s)"
     )
-    parser.add_argument("--ipc-socket", metavar="PATH", help="Path to mpv Unix IPC domain socket")
-    parser.add_argument("-h", "--help", action="store_true", help="Show this help message and exit")
-    parser.add_argument("-v", "--version", action="store_true", help="Show version number and exit")
+    play.add_argument("--ipc-socket", metavar="PATH", help="expose mpv's control socket at PATH")
+    return p
 
-    # Positional target
-    parser.add_argument("target", nargs="?", help="YouTube URL, search query, or saved playlist number")
 
-    args = parser.parse_args(argv)
+def _mode(args: argparse.Namespace, default: PlaybackMode) -> PlaybackMode:
+    if args.stream:
+        return PlaybackMode.STREAM
+    if args.no_mix:
+        return PlaybackMode.NO_MIX
+    if args.light_mix:
+        return PlaybackMode.LIGHT_MIX
+    return default
 
-    if args.version:
-        print(f"ytstr v{VERSION}")
+
+def _login(browser: str) -> int:
+    from ytstr.ytm.auth import AuthManager
+
+    auth = AuthManager()
+    info(f"Connecting to YouTube Music via browser ({browser})...")
+    auth.open_browser_for_login()
+    ok, msg = auth.import_cookies_from_browser(browser)
+    if ok:
+        success(f"✓ {msg}")
         return 0
+    warn(msg)
+    return 1
 
-    if args.help:
-        parser.print_help()
-        return 0
 
-    auth_mgr = AuthManager()
+def _remove(number: int) -> int:
+    removed = remove_playlist(number - 1)
+    if removed is None:
+        error(f"Invalid playlist number: {number}")
+        return 1
+    success(f"Removed playlist: '{removed['name']}'")
+    return 0
+
+
+def _list() -> int:
+    playlists = parse_playlists()
+    if not playlists:
+        info("No saved playlists. Add one with: ytstr --add NAME URL")
+    for i, p in enumerate(playlists, 1):
+        print(f"  {GREEN}{i}.{NC} {p['name']} ({p['url']})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
 
     if args.logout:
-        auth_mgr.logout()
-        success("Logged out. YouTube Music credentials removed.")
-        return 0
+        from ytstr.ytm.auth import AuthManager
 
+        AuthManager().logout()
+        success("Logged out of YouTube Music.")
+        return 0
     if args.login:
-        browser_choice = args.login
-        info(f"Connecting to YouTube Music via browser ({browser_choice})...")
-        auth_mgr.open_browser_for_login()
-        info("Default browser opened to https://music.youtube.com. Attempting session extraction...")
-        ok, msg = auth_mgr.import_cookies_from_browser(browser_choice)
-        if ok:
-            success(f"✓ {msg}")
-            return 0
-        else:
-            warn(f"Note: {msg}")
-            info("Make sure you are logged into YouTube in your browser, then re-run: ytstr --login")
-            return 1
-
-    if args.tui or args.gui or (not args.target and not args.list and not args.add and not args.remove):
-        try:
-            from ytstr.ui.tui import main as run_tui
-
-            mode_idx = 0
-            if args.light_mix:
-                mode_idx = 1
-            elif args.stream:
-                mode_idx = 2
-            elif args.no_mix:
-                mode_idx = 0
-            run_tui(initial_mode_idx=mode_idx)
-            return 0
-        except Exception as e:
-            error(f"Failed to launch TUI: {e}")
-            return 1
-
-    playlists = parse_playlists()
-
+        return _login(args.login)
     if args.list:
-        if not playlists:
-            info("No saved playlists found. Add one with: ytstr --add <name> <url>")
-            return 0
-        info("Saved Playlists:")
-        for i, p in enumerate(playlists):
-            print(f"  {GREEN}{i + 1}.{NC} {p['name']} ({p['url']})")
-        return 0
-
+        return _list()
     if args.add:
-        name, url = args.add
-        if add_playlist(name, url):
-            success(f"Added playlist: '{name}' -> {url}")
-            return 0
-        else:
-            error("Failed to add playlist.")
-            return 1
-
+        add_playlist(*args.add)
+        success(f"Added playlist: '{args.add[0]}'")
+        return 0
     if args.remove is not None:
-        idx = args.remove - 1
-        if 0 <= idx < len(playlists):
-            removed = playlists[idx]
-            if remove_playlist(idx):
-                success(f"Removed playlist: '{removed['name']}'")
-                return 0
-        error(f"Invalid playlist number: {args.remove}")
+        return _remove(args.remove)
+
+    from ytstr.playback.mpv import MpvError
+
+    try:
+        if args.tui or not args.target:
+            from ytstr.ui.tui import run as run_tui
+
+            return run_tui(_mode(args, PlaybackMode.NO_MIX))
+
+        target = args.target
+        if target.isdigit():
+            playlists = parse_playlists()
+            if not 1 <= int(target) <= len(playlists):
+                error(f"Saved playlist #{target} does not exist.")
+                return 1
+            chosen = playlists[int(target) - 1]
+            target = chosen["url"]
+            info(f"Playing saved playlist: {chosen['name']}")
+
+        from ytstr.ui.console import play
+
+        return play(
+            target,
+            _mode(args, PlaybackMode.AUTO_DJ),
+            shuffle=not args.no_shuffle,
+            save_dir=Path(args.save).expanduser() if args.save else None,
+            ipc_socket=args.ipc_socket,
+        )
+    except MpvError as e:
+        error(str(e))
         return 1
+    except KeyboardInterrupt:
+        return 130
 
-    # Playback mode determination
-    if args.stream:
-        mode = PlaybackMode.STREAM
-    elif args.no_mix:
-        mode = PlaybackMode.NO_MIX
-    elif args.light_mix:
-        mode = PlaybackMode.LIGHT_MIX
-    else:
-        mode = PlaybackMode.AUTO_DJ
 
-    shuffle = not args.no_shuffle
-
-    # Resolve target: URL, saved playlist number, or search query
-    target = args.target
-    if target.isdigit():
-        idx = int(target) - 1
-        if 0 <= idx < len(playlists):
-            target = playlists[idx]["url"]
-            info(f"Using saved playlist #{idx + 1}: {playlists[idx]['name']}")
-        else:
-            error(f"Saved playlist #{target} does not exist.")
-            return 1
-
-    coordinator = YtstrCoordinator(
-        target=target,
-        mode=mode,
-        shuffle=shuffle,
-        save_dir=args.save,
-    )
-    if args.ipc_socket:
-        coordinator.cache_mgr.ipc_socket = args.ipc_socket
-
-    return coordinator.run()
+if __name__ == "__main__":
+    sys.exit(main())

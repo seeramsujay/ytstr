@@ -22,11 +22,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "yt-dlp>=2024.3.10",
-    "pydub>=0.25.1",
+    "yt-dlp[default]>=2025.11.12",
     "ytmusicapi>=1.8.0",
-    "pynput>=1.7.6",
-    "audioop-lts>=0.2.2; python_version >= '3.13'",
 ]
 
 [project.optional-dependencies]

@@ -1,43 +1,29 @@
-"""
-Unit tests for playlist parsing, saving, adding, and removing.
-"""
+"""Saved playlists."""
 
-import tempfile
-from pathlib import Path
-from unittest.mock import patch
+import pytest
 
-from ytstr.core.playlist import add_playlist, parse_playlists, remove_playlist, save_playlists, shuffle_tracks
-from ytstr.core.types import Track
+from ytstr.core import playlist
 
 
-def test_parse_and_save_playlists():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        fake_file = Path(tmpdir) / "playlists"
-        with patch("ytstr.core.playlist.PLAYLIST_FILE", fake_file), patch("ytstr.core.playlist.ensure_config_dir"):
-            # Save 2 playlists
-            items = [
-                {"name": "Chill Beats", "url": "https://youtube.com/playlist?list=123"},
-                {"name": "Workout", "url": "https://youtube.com/playlist?list=456"},
-            ]
-            assert save_playlists(items)
-
-            loaded = parse_playlists()
-            assert len(loaded) == 2
-            assert loaded[0]["name"] == "Chill Beats"
-            assert loaded[1]["url"] == "https://youtube.com/playlist?list=456"
-
-            # Add a third
-            add_playlist("Rock", "https://youtube.com/playlist?list=789")
-            assert len(parse_playlists()) == 3
-
-            # Remove second
-            removed = remove_playlist(1)
-            assert removed["name"] == "Workout"
-            assert len(parse_playlists()) == 2
+@pytest.fixture(autouse=True)
+def path(tmp_path, monkeypatch):
+    path = tmp_path / "playlists"
+    monkeypatch.setattr(playlist, "PLAYLIST_FILE", path)
+    return path
 
 
-def test_shuffle_tracks():
-    tracks = [Track(id=f"id{i}", title=f"title{i}") for i in range(20)]
-    shuffled = shuffle_tracks(tracks)
-    assert len(shuffled) == len(tracks)
-    assert set(t.id for t in shuffled) == set(t.id for t in tracks)
+def test_malformed_lines_are_ignored(path):
+    path.write_text("Good|https://x\n\nno separator\n|no name\nno url|\n")
+    assert playlist.parse_playlists() == [{"name": "Good", "url": "https://x"}]
+
+
+def test_a_failed_save_keeps_the_old_file(path):
+    playlist.add_playlist("A", "https://a")
+    with pytest.raises(KeyError):
+        playlist.save_playlists([{"name": "B", "url": "https://b"}, {}])
+    assert [p["name"] for p in playlist.parse_playlists()] == ["A"]
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_remove_out_of_range():
+    assert playlist.remove_playlist(0) is None
