@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# Build Standalone Executable for ytstr (Linux ELF & macOS Mach-O)
-# ==============================================================================
-set -e
+# Build a standalone executable at ./ytstr
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
-echo "→ Building standalone binary ./ytstr..."
-uv run pyinstaller --onefile --name ytstr \
+uv run --with pyinstaller pyinstaller --noconfirm --onefile --name ytstr \
     --paths src \
     --collect-all ytmusicapi \
     --collect-all yt_dlp \
-    --collect-all pynput \
+    --collect-all yt_dlp_ejs \
     src/ytstr/__main__.py
 
-rm -f ./ytstr
-cp dist/ytstr ./ytstr
-chmod +x ./ytstr
-echo "✓ Standalone binary generated at: $(pwd)/ytstr ($(du -h ./ytstr | cut -f1))"
+install -m 755 dist/ytstr ./ytstr
+echo "Built $(pwd)/ytstr ($(du -h ./ytstr | cut -f1))"

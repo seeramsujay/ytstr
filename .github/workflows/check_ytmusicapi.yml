@@ -7,7 +7,7 @@ on:
   workflow_dispatch: # Allows manual trigger anytime
 
 permissions:
-  contents: write
+  contents: read
   issues: write
 
 jobs:
@@ -39,10 +39,9 @@ jobs:
         id: run-tests
         continue-on-error: true
         run: |
-          uv venv
-          uv pip install -e ".[dev]"
+          uv sync
           uv pip install --upgrade ytmusicapi
-          uv run pytest tests/test_ytm.py -v
+          uv run --no-sync pytest tests/test_ytm.py -v
 
       - name: Open Notification Issue on Breaking Change or Version Bump
         if: steps.run-tests.outcome == 'failure' || steps.check-version.outputs.current != steps.check-version.outputs.latest

@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/seeramsujay/ytstr/master/install.sh | bash
 # ==============================================================================
 
-set -e
+set -euo pipefail
 
 # Terminal Colors
 RED='\033[0;31m'
@@ -71,7 +71,7 @@ else
     mkdir -p "$HOME/.local/share"
     if [ -d "$INSTALL_DIR/.git" ]; then
         echo -e "${CYAN}→ Updating existing repository...${NC}"
-        git -C "$INSTALL_DIR" pull --quiet
+        git -C "$INSTALL_DIR" pull --quiet --ff-only
     else
         echo -e "${CYAN}→ Cloning repository...${NC}"
         git clone --quiet "$REPO_URL" "$INSTALL_DIR"
@@ -82,24 +82,21 @@ fi
 # 4. Sync Virtual Environment via uv
 echo -e "${CYAN}→ Building virtual environment and installing dependencies...${NC}"
 cd "$SOURCE_DIR"
-uv sync --quiet --all-extras
+# The launchers below expect it here, whatever the caller's environment says.
+UV_PROJECT_ENVIRONMENT="$SOURCE_DIR/.venv" uv sync --quiet --all-extras --no-dev
 
 # 5. Create Standalone CLI and TUI Launchers in ~/.local/bin
 mkdir -p "$HOME/.local/bin"
 
-# CLI launcher
-cat << EOF > "$HOME/.local/bin/ytstr"
+# Launchers run the environment's entry points directly: no `uv run` process
+# stays resident, and relative paths resolve against the caller's directory.
+for name in ytstr ytstr-tui; do
+    cat << EOF > "$HOME/.local/bin/$name"
 #!/usr/bin/env bash
-exec uv --directory "$SOURCE_DIR" run ytstr "\$@"
+exec "$SOURCE_DIR/.venv/bin/$name" "\$@"
 EOF
-chmod +x "$HOME/.local/bin/ytstr"
-
-# TUI launcher
-cat << EOF > "$HOME/.local/bin/ytstr-tui"
-#!/usr/bin/env bash
-exec uv --directory "$SOURCE_DIR" run ytstr-tui "\$@"
-EOF
-chmod +x "$HOME/.local/bin/ytstr-tui"
+    chmod +x "$HOME/.local/bin/$name"
+done
 
 # Backward compatibility launcher
 ln -sf "$HOME/.local/bin/ytstr-tui" "$HOME/.local/bin/ytstr-gui"
